@@ -50,7 +50,7 @@ from tdifc.latency import created_time, mat_header_time
 
 ROLL = 361            # chunks (~1 h) of the rolling minimum that gives the fastest save
 HALF_S = 0.5          # header times are whole seconds rounded down: +0.5 s on average
-STARTUP_S = 60        # StreamProcessor(min_start_s): no candidate is reported before this much signal
+STARTUP_S = 60        # streaming.START_S: no candidate is reported before this much signal
 
 
 def read_laptop_clock_file(path):

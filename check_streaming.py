@@ -18,7 +18,7 @@ import time
 import numpy as np
 
 from tdifc import paths, parameters as var, peak_detection as pp, scan_preprocessing as sc
-from tdifc.streaming import StreamProcessor
+from tdifc import streaming
 
 FS = var.fs
 
@@ -52,21 +52,21 @@ def main():
 
     # real time: 10 s chunks
     t0 = time.time()
-    st = StreamProcessor(mode=args.mode)
+    st = streaming.new_stream(args.mode)
     ch1, ch2 = data["Ch1"].to_numpy(), data["Ch2"].to_numpy()
     step = int(args.chunk_s * FS)
     outs, lag = [], []
     for i in range(0, len(ch1), step):
-        st.append(ch1[i:i + step], ch2[i:i + step])
-        o = st.process()
+        streaming.add_chunk(st, ch1[i:i + step], ch2[i:i + step])
+        o = streaming.analyse(st)
         outs.append(o)
-        lag += [(st.n - p) / FS for p in o["peaks"]]
-    outs.append(st.process(final=True))
+        lag += [(st["n"] - p) / FS for p in o["peaks"]]
+    outs.append(streaming.analyse(st, final=True))
     pk_s = np.concatenate([o["peaks"] for o in outs])
     X_s = np.concatenate([o["X"] for o in outs])
     M_s = np.concatenate([o["M"] for o in outs])
     assert np.all(np.diff(pk_s) > 0), "real-time candidates not strictly increasing"
-    print(f"realtime: mode {st.mode}, {len(pk_s)} candidates, laser-ON {st.on_samples / FS / 60:.1f} min, "
+    print(f"realtime: mode {st['mode']}, {len(pk_s)} candidates, laser-ON {st['on_samples'] / FS / 60:.1f} min, "
           f"delay from peak to its report: median {np.median(lag) if lag else np.nan:.1f} s, "
           f"max {np.max(lag) if lag else np.nan:.1f} s ({time.time() - t0:.0f} s)")
 

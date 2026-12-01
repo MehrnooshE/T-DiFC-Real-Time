@@ -67,7 +67,8 @@ from pyqtgraph.Qt import QtWidgets, QtCore, QtGui
 # ── This folder ───────────────────────────────────────────────────────────────
 from tdifc import paths, parameters as var
 from tdifc.model import FusionEnsemble
-from tdifc.streaming import StreamProcessor, looks_pulsed
+from tdifc import streaming
+from tdifc.streaming import looks_pulsed
 from tdifc import peak_detection as pkd, scan_preprocessing as scp, spectral as spc
 from tdifc import signal_functions as sigf
 from tdifc import nas_latency, nas_app_latency
@@ -580,7 +581,7 @@ class Worker(threading.Thread):
         self.finished = False
         self.src = source
         self.out_dir = out_dir
-        self.stream = StreamProcessor(mode=mode)
+        self.stream = streaming.new_stream(mode)
         self.model_path = model_path
         self.cut_off = cut_off
         self.model = None
@@ -593,6 +594,7 @@ class Worker(threading.Thread):
         self._wake = threading.Event()   # set by the watcher when the chunk waited for is complete
         self.counts = dict(candidates=0, detected=0, detected_not_at_laser_edge=0)
         self.backlog = None         # what the offline analysis of the saved data did (summary.json)
+        self._held = []             # chunks not shown yet: the analysis waits for more signal (_rt_piece)
         self._y = dict(n=0, max=-np.inf, seen=set(), done=False)   # signal maximum at the start
         self.lat = None             # LatencyLog (--latency): timing of every chunk, DAQ -> window
         self._lat_waited = None     # the chunk the worker last found missing (it then arrived live)
@@ -772,7 +774,7 @@ class Worker(threading.Thread):
         continuous decision and Otsu threshold (scan_preprocessing.preprocess_pulsed / _regular,
         build_windows), scored in one batch. Unlike the offline files, a block ends in a laser-OFF
         gap, so no pulse is cut in two. The real-time analysis then continues from the last such
-        gap before the end of the saved data (StreamProcessor.seed), so nothing is counted twice."""
+        gap before the end of the saved data (streaming.seed), so nothing is counted twice."""
         t_start = time.time()
         while True:                                           # the first readable file (fixes the channel layout)
             first = self.next_idx
@@ -792,7 +794,7 @@ class Worker(threading.Thread):
             self._progress(None)
             return                                            # little saved data: real time from the start
         fs, block = SAMPLING_RATE, int(OFFLINE_BLOCK_SECS * SAMPLING_RATE)
-        keep = max(self.stream.keep, self.stream.mode_win) + self.stream.context
+        keep = streaming.SEED_S * SAMPLING_RATE
         n_total_est = len(idxs) * len(ch1)
         self._t_first = time0 if time0 is not None else (first - 1) * len(ch1) / fs   # recording time of the data
         self._n_total_est = n_total_est
@@ -833,7 +835,7 @@ class Worker(threading.Thread):
         self.next_idx = idxs[-1] + 1
         self.backlog = {"chunks": len(idxs), "first_chunk": idxs[0], "last_chunk": idxs[-1],
                         "blocks": self._block_no, "hours": round(self.chunks[-1][1] / fs / 3600, 4),
-                        "real_time_from_s": (round(self._time_of(self.stream.commit)[0], 3)
+                        "real_time_from_s": (round(self._time_of(self.stream["commit"])[0], 3)
                                              if self.analysis != "offline" else None),
                         "seconds_taken": round(time.time() - t_start, 1)}
         log_worker.info("saved data analysed offline in %.0f s (%d candidates, %d detected)%s",
@@ -847,7 +849,7 @@ class Worker(threading.Thread):
         fs = SAMPLING_RATE
         p1, p2, start = self._pend
         d1, d2 = np.concatenate(p1), np.concatenate(p2)
-        mode_req = self.stream.mode_req
+        mode_req = self.stream["mode_req"]
         otsu = float(pkd.OtsuThreshold(d1, bins_num=scp.OTSU_BINS))
         pulsed = looks_pulsed(d1, otsu) if mode_req == "auto" else mode_req == "pulsed"
         search, min_off = int(SAFE_CUT_SEARCH_SECS * fs), int(SAFE_CUT_OFF_SECS * fs)
@@ -890,13 +892,13 @@ class Worker(threading.Thread):
         t_plot, d_plot = self._display_range(start, start + upto, d1, d2, start, mode, otsu)
         c1, c2 = self._ctx
         c1, c2 = np.concatenate([c1, d1[:H]]), np.concatenate([c2, d2[:H]])
-        keep = max(self.stream.keep, self.stream.mode_win) + self.stream.context
+        keep = streaming.SEED_S * SAMPLING_RATE
         self._ctx = (c1[-keep:], c2[-keep:])
         self._pend = ([d1[H:]], [d2[H:]], start + H)
         if final and self.analysis != "offline":   # real time continues at start + H (last minutes as context)
             r1 = np.concatenate([self._ctx[0], d1[H:]])
             r2 = np.concatenate([self._ctx[1], d2[H:]])
-            self.stream.seed(r1, r2, start + H - len(self._ctx[0]), start + H, self._on_off)
+            streaming.seed(self.stream, r1, r2, start + H - len(self._ctx[0]), start + H, self._on_off)
         summary = self._write_summary(self.chunks[-1][2], mode, otsu,
                                       n_total=start + upto, on_samples=self._on_off)
         PLOT_QUEUE.put({"kind": "chunk", "chunk": self.chunks[-1][2], "t_plot": t_plot, "d_plot": d_plot,
@@ -945,8 +947,8 @@ class Worker(threading.Thread):
         return cands
 
     def _write_summary(self, last_chunk, mode, otsu, n_total=None, on_samples=None):
-        n_total = self.stream.n if n_total is None else n_total
-        on_samples = self.stream.on_samples if on_samples is None else on_samples
+        n_total = self.stream["n"] if n_total is None else n_total
+        on_samples = self.stream["on_samples"] if on_samples is None else on_samples
         on_h = on_samples / SAMPLING_RATE / 3600
         summary = {"exp_name": self.src.exp_name, "chunks": len(self.chunks), "last_chunk": last_chunk,
                    "hours_recorded": round(n_total / SAMPLING_RATE / 3600, 4),
@@ -1083,11 +1085,11 @@ class Worker(threading.Thread):
         """Real-time analysis of one 10-s piece (a whole DiDAQ chunk, or a slice of a longer file).
         lat: the chunk's LatencyLog id (--latency), else None."""
         n0, t_disp = self._add_chunk(idx, len(ch1), tvec, names[0])
-        assert n0 == self.stream.n, "chunk table and stream out of step"
+        assert n0 == self.stream["n"], "chunk table and stream out of step"
         time0 = float(t_disp[0])
-        self.stream.append(ch1, ch2)
-        res = self.stream.process()
-        t_plot, d_plot = display_chunk(t_disp, np.stack([ch1, ch2], 1), self.stream.mode, self.stream.otsu)
+        streaming.add_chunk(self.stream, ch1, ch2)
+        res = streaming.analyse(self.stream)
+        t_plot, d_plot = display_chunk(t_disp, np.stack([ch1, ch2], 1), self.stream["mode"], self.stream["otsu"])
         if lat is not None:
             self.lat.mark(lat, "processed", n_samples=len(ch1), t_first_s=time0, t_last_s=float(t_disp[-1]))
         cands, lat_rows = [], []
@@ -1120,7 +1122,7 @@ class Worker(threading.Thread):
                 self._progress(f"Analysing the saved data (real-time algorithm): at {self._hm(time0 + len(ch1) / SAMPLING_RATE)}"
                                f" of {self._hm(self._t_first)} - {self._hm(t_end)} h", done / n_saved)
             self._rt_ticks += 1
-        PLOT_QUEUE.put({
+        self._held.append({
             "kind"      : "chunk",
             "chunk"     : idx,
             "t_plot"    : t_plot,
@@ -1130,8 +1132,16 @@ class Worker(threading.Thread):
             "summary"   : summary,
             "lat_id"    : lat,
         })
+        # While the analysis waits for more signal (the first 60 s; continuous laser: until the
+        # 60-s buffer is full), the chunk is held; all held chunks are shown with the chunk that
+        # completes the buffer, together with its candidates.
+        if not res["buffering"]:
+            for msg in self._held:
+                PLOT_QUEUE.put(msg)
+                if msg["lat_id"] is not None:
+                    self.lat.mark(msg["lat_id"], "queued")
+            self._held = []
         if lat is not None:                         # after the queue: off the critical path
-            self.lat.mark(lat, "queued")
             self.lat.candidates(lat, idx, lat_rows)
             self.lat.file_times(lat, self.src.root, names)
 

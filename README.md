@@ -9,8 +9,8 @@ The folder is standalone: the code, the labeled training data, the trained model
 ```
 ├── tdifc_app.py               the real-time app (GUI), run from the terminal
 ├── tdifc_app_desktop.py       the same app with a start-up window, for the macOS app (see Desktop app)
-├── tdifc_app_desktop.spec     PyInstaller recipe of "t-DiFC Live v5.app"
-├── build_mac.sh               builds dist/t-DiFC Live v5.app and the zip to share
+├── tdifc_app_desktop.spec     PyInstaller recipe of "t-DiFC Live v6.app"
+├── build_mac.sh               builds dist/t-DiFC Live v6.app and the zip to share
 ├── requirements-build.txt     extra packages for the build (PyInstaller)
 ├── train_fusion_torch.py      trains the 5 seeds in PyTorch -> models/
 ├── evaluate_fusion_torch.py   val / test metrics at the 0.6 cut-off; comparison with the Keras seeds
@@ -137,7 +137,7 @@ or give the difference as `--laptop_minus_nas <s>`. Without either, the laptop �
 
 ## Desktop app (macOS)
 
-`tdifc_app_desktop.py` is `tdifc_app.py` with a start-up window, packaged as **t-DiFC Live v5.app**, so the app can be shared with people who do not use the terminal (no Python or environment needed).
+`tdifc_app_desktop.py` is `tdifc_app.py` with a start-up window, packaged as **t-DiFC Live v6.app**, so the app can be shared with people who do not use the terminal (no Python or environment needed).
 
 **Build** (on a Mac, in this folder, with the environment of *Setup*):
 
@@ -145,9 +145,9 @@ or give the difference as `--laptop_minus_nas <s>`. Without either, the laptop �
 ./build_mac.sh
 ```
 
-It takes about 3 min and writes `dist/t-DiFC Live v5.app` (~500 MB, PyTorch included) and **`dist/t-DiFC-Live-v5-mac-arm64.zip`** (~180 MB), the file to share (e.g. as a GitHub Release asset or by Teams / OneDrive). A build on Apple silicon runs on Apple-silicon Macs (M1 or later, macOS 12+); build on an Intel Mac for Intel Macs. `build/` and `dist/` are not committed.
+It takes about 3 min and writes `dist/t-DiFC Live v6.app` (~500 MB, PyTorch included) and **`dist/t-DiFC-Live-v6-mac-arm64.zip`** (~180 MB), the file to share (e.g. as a GitHub Release asset or by Teams / OneDrive). A build on Apple silicon runs on Apple-silicon Macs (M1 or later, macOS 12+); build on an Intel Mac for Intel Macs. `build/` and `dist/` are not committed.
 
-**Use.** Unzip, move *t-DiFC Live v5* to Applications and double-click it. The start-up window asks for:
+**Use.** Unzip, move *t-DiFC Live v6* to Applications and double-click it. The start-up window asks for:
 - **Data**: the experiment folder DiDAQ writes into (the one with `F1`, `F2`, …; choosing `F1` itself also works). The experiment name is read from the chunk files, and the window shows what it found (e.g. *7490 chunk files, about 20.8 h*). A folder that is still empty is fine: the app waits for DiDAQ.
 - **Analysis**: real time (default), offline then real time, or offline only (as `--analysis`).
 - **Results**: by default `~/Documents/t-DiFC results/<experiment name>/`, with `candidates.csv`, `summary.json`, `review.csv` and the log `tdifc_app.log`.
@@ -155,9 +155,9 @@ It takes about 3 min and writes `dist/t-DiFC Live v5.app` (~500 MB, PyTorch incl
 
 **Start** opens the main window (as `tdifc_app.py`). The choices are remembered for the next start. From the terminal, the desktop version still takes the options of `tdifc_app.py`; with `--save_dir` and `--exp_name` it skips the start-up window.
 
-**First start on another Mac.** The app is not signed with an Apple Developer ID, so macOS blocks it the first time: *"t-DiFC Live v5" cannot be opened* (or *Apple could not verify…*). Once per Mac:
+**First start on another Mac.** The app is not signed with an Apple Developer ID, so macOS blocks it the first time: *"t-DiFC Live v6" cannot be opened* (or *Apple could not verify…*). Once per Mac:
 - macOS 14 and older: right-click (Control-click) the app → **Open** → **Open**.
-- macOS 15 and newer: double-click once, then **System Settings → Privacy & Security**, scroll down to *"t-DiFC Live v5" was blocked* → **Open Anyway**.
+- macOS 15 and newer: double-click once, then **System Settings → Privacy & Security**, scroll down to *"t-DiFC Live v6" was blocked* → **Open Anyway**.
 
 macOS then asks once for access to the network volume (NAS) and the Documents folder: allow both. (Signing and notarizing the app with an Apple Developer account removes the warning.)
 
@@ -165,10 +165,10 @@ macOS then asks once for access to the network volume (NAS) and the Documents fo
 
 The app runs the pipeline's own functions (`peak_detection.py`, `scan_preprocessing.py`, `spectral.py`, copied) on the data stream (`tdifc/streaming.py`):
 
-- **Pulsed laser** (~10 s ON / ~40 s OFF): laser-ON segments by Otsu thresholding of Ch1, the same 5-sample ON/OFF overshoots, segments shorter than the 2 s background window treated as OFF, and each segment's 2 s rolling-median background removal and adaptive 4.5σ peak detection (candidates < 100 ms apart merged). A segment is processed once it is complete (laser OFF again), i.e. whole, as offline; its candidates appear at the end of the segment, about 10 s after the peak. The only difference from offline: the Otsu threshold is computed from the last 5 min of Ch1 (it follows slow drifts of the laser level) instead of once per recording file.
-- **Continuous laser**: the signal from 30 s before the last finalized sample to the newest one is preprocessed as one segment; candidates up to 3 s before the newest sample are finalized (delay ~3–13 s).
+- **Pulsed laser** (~10 s ON / ~40 s OFF): laser-ON segments by Otsu thresholding of Ch1, the same 5-sample ON/OFF overshoots, segments shorter than the 2 s background window treated as OFF, and each segment's 2 s rolling-median background removal and adaptive 4.5σ peak detection (candidates < 100 ms apart merged). Every chunk is analysed as it arrives. A segment is processed once it is complete (laser OFF again), i.e. whole, as offline: a segment still ON at the end of a chunk waits for the next chunk. Its candidates therefore appear with the chunk in which the laser switched OFF: 0–20 s after the peak (about 10 s on average). The only difference from offline: the Otsu threshold is computed from the last 5 min of Ch1 (it follows slow drifts of the laser level) instead of once per recording file.
+- **Continuous laser**: the signal is analysed in 60-s buffers (6 chunks; `CONT_BUFFER_S` in `tdifc/streaming.py`). Each buffer is preprocessed as one segment together with the last 2 s of the previous buffer: its last 1 s (`CONT_TAIL_S`), whose candidates were left for this buffer, and 1 s before that (`CONT_CONTEXT_S`) for the 2-s background median. The start of that segment is moved back to the nearest even second of the recording (`CONT_ALIGN_GRID`), as offline: the adaptive threshold is set per 2-s block counted from the segment's start, and a 1-s shift of the blocks changes ~17% of the candidates (mostly noise near the threshold). The stitched signal was already received, so it adds no delay. On 50 h of continuous scans (`compare_continuous_context.py`, `results/continuous_context/FINDINGS.md`): 0.5% of candidates differ from offline, 2 of 2,636 detected cells. Candidates in the last 1 s of the buffer are left for the next buffer, so none is lost or counted twice. The trace and the candidates are shown once per buffer (delay 1–61 s after the peak).
 - **Windows and scoring** as offline: 2,001-sample window of the background-subtracted signal (OFF gaps = 0) around each candidate, invalid mask, joint standardization; spectral input (ALS + Ch2 scaling, centre ±100 ms, 0–300 Hz); 5-seed mean probability; detected if ≥ 0.6.
-- Processing starts after the first minute of data (needed for the pulsed / continuous decision).
+- Processing starts after the first minute of data (needed for the Otsu threshold and the pulsed / continuous decision); the first minute is shown when it is analysed.
 - **Data saved before the app started** (app started during an experiment, or restarted): these chunks are analysed as by the offline pipeline, in 2-h blocks (its recording-file length), each with its own pulsed / continuous decision and Otsu threshold (`preprocess_pulsed` / `preprocess_regular`, `build_windows`), and scored in one batch; the display is updated once per block. The status line says which part of the recording is being analysed and the step (e.g. *0:00 - 2:00 h (block 1 of 2) - scoring the candidates*), with a progress bar under it for the current block that starts again for the next block. Unlike the offline files, a block ends in a laser-OFF gap of at least 2 s, so no pulse is cut in two. The real-time analysis then continues from the last laser-OFF gap before the end of the saved data, with the last minutes as context, so no candidate is counted twice or missed. On 4 h of BCMM1 (3.83 h saved, the rest arriving live): 34 s for the saved part; compared with the offline pipeline on the two 2-h files, 516 of 518 candidates in common (the others at the file boundary), the same 385 detected peaks and identical probabilities.
 
 `check_streaming.py "<file>.mat" --score` replays a recording through the real-time path and compares it with the offline per-file preprocessing. On two 2-h pulsed clearance-cohort files (`logs/check_streaming.log`):
