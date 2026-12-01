@@ -50,7 +50,7 @@ NAS:
 """
 
 # ── Standard library ──────────────────────────────────────────────────────────
-import os, re, sys, csv, json, html, time, bisect, signal, argparse
+import os, re, io, sys, csv, json, html, time, bisect, signal, argparse
 import logging, threading, queue, traceback
 
 # ── Third-party ───────────────────────────────────────────────────────────────
@@ -70,7 +70,7 @@ from tdifc.model import FusionEnsemble
 from tdifc.streaming import StreamProcessor, looks_pulsed
 from tdifc import peak_detection as pkd, scan_preprocessing as scp, spectral as spc
 from tdifc import signal_functions as sigf
-from tdifc import nas_latency
+from tdifc import nas_latency, nas_app_latency
 from tdifc.latency import LatencyLog
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -116,6 +116,8 @@ POLL_SECS            = 1.0      # how often the worker looks for the next chunk 
 RT_SLICE_SECS        = 10       # real time: a longer file (e.g. chunks stitched together) is fed in 10-s slices
 TIME_GAP_SECS        = 0.05     # a step of more than this in a file's `time` vector is a gap (pause, lost data)
 GAP_TIMEOUT_SECS     = 60       # a missing chunk is skipped after this long if later ones exist
+NOT_READY_TIMEOUT_SECS = 120    # a chunk file still empty / incomplete / erroring is retried this long, then skipped
+DISPLAY_GAP_SECS     = 0.5      # trace: no line across a time step longer than this (missing data: a NaN point)
 TORCH_THREADS        = 2        # keep the GUI responsive
 ANALYSIS_MODES       = ("real-time", "offline-then-real-time", "offline")   # --analysis
 DEFAULT_ANALYSIS     = "real-time"
@@ -200,46 +202,69 @@ class ChunkReadError(RuntimeError):
     """A chunk file that cannot be used (wrong format or contents); the reason is for the user."""
 
 
+class ChunkNotReady(ChunkReadError):
+    """A chunk file that is not usable yet: empty, still growing, not yet a complete .mat file, or a
+    passing file-server error. The worker tries it again (NOT_READY_TIMEOUT_SECS) before skipping it."""
+
+
 def load_mat_stable(path: str, tries: int = 25, wait: float = 0.2):
-    """Load a chunk that may still be being written: its size must be stable and
-    loadmat must succeed. Returns (data (N, C), time (N,) or None).
-    A complete file that cannot be used raises ChunkReadError with the reason at once."""
-    last, err = -1, None
-    for _ in range(tries):
+    """Load a chunk that may still be being written: the same number of bytes must be read twice
+    (or the file be older than 2 s) and loadmat must succeed. Returns (data (N, C), time (N,) or None).
+    The bytes are read whatever size the file reports: the Mac's SMB client can report a new file as
+    0 bytes for a while (cached from when the sync tool created it). A complete file that cannot be
+    used raises ChunkReadError with the reason at once; one still empty / incomplete after `tries`
+    raises ChunkNotReady (tried again later by the worker).
+    The time of each part (file details, waiting, download, unpacking) goes to the Latency tab."""
+    last, err, size = -1, None, 0
+    t_begin, t_stat = time.perf_counter(), 0.0
+    for k in range(tries):
+        if k:
+            time.sleep(wait)
         try:
-            st = os.stat(path)                                     # one call: size, times
-            size = st.st_size
-            settled = time.time() - st.st_mtime > 2.0                 # an older file is complete
-            if size > 0 and (size == last or settled):
-                try:
-                    mat = sio.loadmat(path, squeeze_me=False)
-                except NotImplementedError:                   # scipy: MATLAB v7.3 (HDF5) file
-                    raise ChunkReadError("saved as a MATLAB v7.3 file, which cannot be read - re-save it in "
-                                         "MATLAB with save(..., '-v7')")
-                except Exception as e:
-                    if settled:
-                        raise ChunkReadError(f"not a readable .mat file ({e})")
-                    raise
-                if "data" not in mat:
-                    names = ", ".join(k for k in mat if not k.startswith("__")) or "none"
-                    raise ChunkReadError(f"no variable 'data' in the file (variables: {names}); it must hold "
-                                         f"the signal as samples x channels, plus 'time' in seconds")
-                raw = np.asarray(mat["data"], dtype=np.float64)
-                if raw.ndim == 1:
-                    raw = raw.reshape(-1, 1)
-                if raw.shape[0] < raw.shape[1]:
-                    raw = raw.T
-                t = np.asarray(mat["time"]).ravel().astype(np.float64) if "time" in mat else None
-                FILE_TIMES[os.path.basename(path)] = (nas_latency.header_time(mat.get("__header__")),
-                                                      getattr(st, "st_birthtime", None) or st.st_mtime)
-                return raw, t
-            last = size
-        except ChunkReadError:
-            raise
-        except Exception as e:
+            a = time.perf_counter()
+            with open(path, "rb") as fh:                           # download, then unpack (timed apart)
+                st = os.fstat(fh.fileno())                         # size, times as of this open
+                t_stat += time.perf_counter() - a
+                a = time.perf_counter()
+                data_bytes = fh.read()
+            b = time.perf_counter()
+        except OSError as e:                                       # e.g. EIO from the file server: try again
             last, err = -1, e
-        time.sleep(wait)
-    raise ChunkReadError(f"could not be read{f' ({err})' if err else ''}")
+            continue
+        size = len(data_bytes)
+        off = nas_app_latency.nas_offset() or 0.0                 # file times are on the NAS clock
+        settled = time.time() + off - st.st_mtime > 2.0               # an older file is complete
+        stable, last = size == last, size
+        if size == 0 or not (stable or settled):
+            continue
+        try:
+            mat = sio.loadmat(io.BytesIO(data_bytes), squeeze_me=False)
+            c = time.perf_counter()
+        except NotImplementedError:                       # scipy: MATLAB v7.3 (HDF5) file
+            raise ChunkReadError("saved as a MATLAB v7.3 file, which cannot be read - re-save it in "
+                                 "MATLAB with save(..., '-v7')")
+        except Exception as e:
+            if settled and stable:                         # the same bytes twice, and not new: broken
+                raise ChunkReadError(f"not a readable .mat file ({e})")
+            err = e
+            continue
+        if "data" not in mat:
+            names = ", ".join(k for k in mat if not k.startswith("__")) or "none"
+            raise ChunkReadError(f"no variable 'data' in the file (variables: {names}); it must hold "
+                                 f"the signal as samples x channels, plus 'time' in seconds")
+        raw = np.asarray(mat["data"], dtype=np.float64)
+        if raw.ndim == 1:
+            raw = raw.reshape(-1, 1)
+        if raw.shape[0] < raw.shape[1]:
+            raw = raw.T
+        t = np.asarray(mat["time"]).ravel().astype(np.float64) if "time" in mat else None
+        birth = getattr(st, "st_birthtime", None) or st.st_mtime
+        FILE_TIMES[os.path.basename(path)] = (nas_latency.header_time(mat.get("__header__")), birth)
+        nas_app_latency.LOG.file_read(os.path.basename(path), stat=t_stat, download=b - a, unpack=c - b,
+                                      wait=max(0.0, (a - t_begin) - t_stat), bytes=size,
+                                      mtime=st.st_mtime, birth=birth)
+        return raw, t
+    raise ChunkNotReady(f"not complete yet ({err if err else f'{size} bytes'})")
 
 
 class ChunkSource:
@@ -279,7 +304,7 @@ class ChunkSource:
             try:
                 d, tf = load_mat_stable(p)
             except ChunkReadError as e:
-                raise ChunkReadError(f"{os.path.basename(p)}: {e}") from None
+                raise type(e)(f"{os.path.basename(p)}: {e}") from None
             cols.append(d)
             names.append(os.path.basename(p))
             t = tf if t is None else t
@@ -420,7 +445,7 @@ class FolderSource:
             try:
                 d, tf = load_mat_stable(p)
             except ChunkReadError as e:
-                raise ChunkReadError(f"{os.path.basename(c[f])}: {e}") from None
+                raise type(e)(f"{os.path.basename(c[f])}: {e}") from None
             cols.append(d)
             names.append(os.path.basename(c[f]))
             t = tf if t is None else t
@@ -506,7 +531,10 @@ class AutoSource:
         return self.impl is not None and self.impl.ready(idx)
 
     def load(self, idx):
-        return self.impl.load(idx)
+        t0 = time.time()
+        out = self.impl.load(idx)
+        nas_app_latency.LOG.chunk_read(idx, t0, time.time(), out[3])   # Latency tab, NAS -> app
+        return out
 
 
 def time_segments(t, n):
@@ -561,6 +589,8 @@ class Worker(threading.Thread):
         self.chunks = []            # (start sample, end sample, chunk index, time0, file name)
         self._chunk_starts = []     # start samples of self.chunks (bisect in _time_of)
         self.next_idx = None
+        self._nas_waited = None     # chunk found missing at the last check, no pause since (Latency tab)
+        self._wake = threading.Event()   # set by the watcher when the chunk waited for is complete
         self.counts = dict(candidates=0, detected=0, detected_not_at_laser_edge=0)
         self.backlog = None         # what the offline analysis of the saved data did (summary.json)
         self._y = dict(n=0, max=-np.inf, seen=set(), done=False)   # signal maximum at the start
@@ -574,6 +604,10 @@ class Worker(threading.Thread):
 
     def run(self):
         torch.set_num_threads(TORCH_THREADS)
+        if self.analysis != "offline":                 # Latency tab, NAS -> app: new chunks only
+            nas_app_latency.Watcher(lambda: self.next_idx, self._watch_ready, self.stop_event,
+                                    dirs=self._watch_dirs, wake=self._wake.set).start()
+            nas_app_latency.NasClock(self.src.root, self.stop_event).start()
         self.model = FusionEnsemble(self.model_path)
         if self.cut_off is None:
             self.cut_off = self.model.cut_off
@@ -585,6 +619,7 @@ class Worker(threading.Thread):
         caught_up = False
         while not self.stop_event.is_set():
             if self.pause_event.is_set():
+                self._nas_waited = None
                 if time.time() - last_report > 2.0:          # tell the GUI how much is waiting
                     PLOT_QUEUE.put({"kind": "paused", "waiting_s": self._chunks_waiting() * self._chunk_secs()})
                     last_report = time.time()
@@ -613,12 +648,14 @@ class Worker(threading.Thread):
                         return                              # no new data is read
                     continue
                 if self.src.ready(self.next_idx):
+                    nas_app_latency.LOG.found(self.next_idx, time.time(), self._nas_waited == self.next_idx)
                     self._lat_seen = (time.time(), self._lat_waited == self.next_idx)
                     self._handle_chunk(self.next_idx)
                     self.next_idx += 1
                     waiting_since = None
                     continue
                 self._lat_waited = self.next_idx
+                self._nas_waited = self.next_idx
                 later = any(self.src.ready(self.next_idx + k) for k in range(1, 6))
                 if later:
                     waiting_since = waiting_since or time.time()
@@ -628,7 +665,8 @@ class Worker(threading.Thread):
                         self.next_idx += 1
                         waiting_since = None
                         continue
-                time.sleep(POLL_SECS)
+                if self._wake.wait(POLL_SECS):             # woken by the watcher: the chunk is there
+                    self._wake.clear()
             except ChunkReadError as e:
                 self._read_error(self.next_idx, e)
                 self.next_idx = (self.next_idx or 0) + 1
@@ -739,7 +777,7 @@ class Worker(threading.Thread):
         while True:                                           # the first readable file (fixes the channel layout)
             first = self.next_idx
             try:
-                ch1, ch2, tvec, names = self.src.load(first)
+                ch1, ch2, tvec, names = self._load(first)
                 self._y_check(first, ch1, ch2)
                 break
             except ChunkReadError as e:
@@ -773,7 +811,7 @@ class Worker(threading.Thread):
                 return
             if idx != first:
                 try:
-                    ch1, ch2, tvec, names = self.src.load(idx)
+                    ch1, ch2, tvec, names = self._load(idx)
                     self._y_check(idx, ch1, ch2)
                 except ChunkReadError as e:
                     self._read_error(idx, e)
@@ -926,6 +964,19 @@ class Worker(threading.Thread):
         os.replace(tmp, os.path.join(self.out_dir, "summary.json"))
         return summary
 
+    def _watch_ready(self, i):
+        """The watcher's check of chunk i (the app's own check); None if the layout is not known
+        yet or is not DiDAQ's (the next file's name is not known)."""
+        impl = getattr(self.src, "impl", self.src)
+        return impl.ready(i) if isinstance(impl, ChunkSource) else None
+
+    def _watch_dirs(self):
+        """The folders of the chunk files (F1, F2 ...) for the watcher's folder watch."""
+        impl = getattr(self.src, "impl", self.src)
+        if not isinstance(impl, ChunkSource):
+            return []
+        return [os.path.join(impl.root, f"F{f}") for f in range(1, (impl.n_fibers or 1) + 1)]
+
     def _chunks_waiting(self):
         return 0 if self.next_idx is None else self._count_ready_from(self.next_idx)
 
@@ -949,6 +1000,23 @@ class Worker(threading.Thread):
         k = bisect.bisect_right(self._chunk_starts, sample) - 1
         s0, _, _, t0, fname = self.chunks[max(k, 0)]
         return t0 + (sample - s0) / SAMPLING_RATE, self.chunks[max(k, 0)][2], fname
+
+    def _load(self, idx):
+        """src.load(idx); a file that is not complete yet (ChunkNotReady: empty, still being written,
+        a passing file-server error) is tried again for up to NOT_READY_TIMEOUT_SECS before it is
+        a read error (the chunk is then skipped)."""
+        t0, first = time.time(), True
+        while True:
+            try:
+                return self.src.load(idx)
+            except ChunkNotReady as e:
+                waited = time.time() - t0
+                if waited >= NOT_READY_TIMEOUT_SECS or self.stop_event.is_set():
+                    raise ChunkReadError(f"{e}, still after {waited:.0f} s") from None
+                if first:
+                    log_scan.warning("chunk %s: %s - trying again (up to %d s)", idx, e, NOT_READY_TIMEOUT_SECS)
+                    first = False
+                self.stop_event.wait(POLL_SECS)
 
     def _read_error(self, idx, err):
         """A file that cannot be used: logged and shown in the window; it is skipped as a missing chunk."""
@@ -977,7 +1045,7 @@ class Worker(threading.Thread):
         seen, live = self._lat_seen or (time.time(), False)
         self._lat_seen = None
         try:
-            ch1, ch2, tvec, names = self.src.load(idx)
+            ch1, ch2, tvec, names = self._load(idx)
         except ChunkReadError as e:
             self._read_error(idx, e)
             return
@@ -1182,6 +1250,16 @@ class DisplayBuffer:
         self.n = 0
 
     def append(self, t, d):                    # t (k,), d (k, n_ch)
+        t, d = np.asarray(t, dtype=np.float64), np.asarray(d, dtype=np.float32)
+        if len(t) == 0:
+            return
+        # missing data (a skipped file, a pause in a file's time vector): one NaN point in the gap,
+        # so the curves (connect="finite") draw no line across it at any zoom / downsampling
+        prev = np.concatenate([[self._t[self.n - 1] if self.n else t[0]], t[:-1]])
+        gaps = np.flatnonzero(t - prev > DISPLAY_GAP_SECS)
+        if len(gaps):
+            t = np.insert(t, gaps, (prev[gaps] + t[gaps]) / 2)
+            d = np.insert(d, gaps, np.nan, axis=0)
         k = len(t)
         if self.n + k > len(self._t):
             cap = max(2 * len(self._t), self.n + k)
@@ -1205,6 +1283,7 @@ class DisplayBuffer:
         return self._t[:self.n]
 
     def ch(self, k):
+        """Values of channel k; NaN at the gap points (missing data)."""
         return self._d[k, :self.n]
 
 
@@ -1858,7 +1937,7 @@ class TDiFCWindow:
         a, b = np.searchsorted(tb, [lo, hi])
         a, b = max(a - 1, 0), min(b + 1, len(tb))
         for k, crv in enumerate(self._mag_curves):
-            crv.setData(tb[a:b], self._buf.ch(k)[a:b], skipFiniteCheck=True)
+            crv.setData(tb[a:b], self._buf.ch(k)[a:b], connect="finite", skipFiniteCheck=True)
         for p in self._mag_plots:
             p.setXRange(lo, hi, padding=0)
         if self._mag_fixed_y.isChecked():
@@ -1914,6 +1993,7 @@ class TDiFCWindow:
             return                                             # same pulse: limits unchanged
         for k, p in enumerate(self._mag_plots):
             v = self._buf.ch(k)[sel][on]
+            v = v[np.isfinite(v)]                               # not the gap points (missing data)
             if len(v) == 0:
                 continue
             y0, y1 = float(v.min()), float(v.max())
@@ -2208,7 +2288,8 @@ class TDiFCWindow:
     # ----------------------------------------------------------- clearance ---
     # -------------------------------------------------------------- latency ---
     def _build_latency_tab(self):
-        """Latency tab: sub-tabs per stage; for now DAQ laptop -> NAS (tdifc/nas_latency.py)."""
+        """Latency tab: sub-tabs per stage: DAQ laptop -> NAS (tdifc/nas_latency.py), NAS -> app
+        (tdifc/nas_app_latency.py)."""
         page = QtWidgets.QWidget()
         page.setObjectName("sidepage")
         lay = QtWidgets.QVBoxLayout(page)
@@ -2216,12 +2297,13 @@ class TDiFCWindow:
         self._lat_tabs = QtWidgets.QTabWidget()
         self._lat_tabs.setDocumentMode(True)
         self._lat_tabs.addTab(self._build_nas_latency_page(), "DAQ laptop → NAS")
+        self._lat_tabs.addTab(self._build_app_latency_page(), "NAS → app")
         lay.addWidget(self._lat_tabs)
-        self._lat_chunks, self._lat_pos, self._lat_result = {}, 0, None
+        self._lat_chunks, self._lat_pos, self._lat_result, self._la_result = {}, 0, None, None
         return page
 
     @staticmethod
-    def _lat_plot(xlabel, ylabel):
+    def _lat_plot(xlabel, ylabel, height=230):
         """A fixed plot: no zoom or pan with the mouse; the wheel scrolls the page."""
         pw = FixedPlotWidget(background="w")
         p = pw.getPlotItem()
@@ -2233,8 +2315,72 @@ class TDiFCWindow:
         p.setMouseEnabled(x=False, y=False)
         p.setMenuEnabled(False)
         p.hideButtons()
-        pw.setFixedHeight(230)
+        pw.setFixedHeight(height)
         return pw, p
+
+    @staticmethod
+    def _lat_hist_plot(xlabel, color, height=230, ylabel="chunk files"):
+        """Histogram plot with a log count axis (bar height = log10(count) + 1)."""
+        w, p = TDiFCWindow._lat_plot(xlabel, ylabel, height)
+        bars = pg.BarGraphItem(x=[], height=[], width=1, brush=pg.mkBrush(color), pen=pg.mkPen("#ffffff"))
+        p.addItem(bars)
+        p.getAxis("left").setTicks([[(k + 1, f"{10 ** k:g}") for k in range(7)], []])
+        return w, p, bars
+
+    @staticmethod
+    def _lat_hist(bars, plot, d):
+        """Bars of the distribution of d (ms), ~70 bins of a round width, log count."""
+        d = np.asarray(d, float)
+        if not len(d):
+            bars.setOpts(x=[], height=[])
+            return
+        span = max(float(d.max()), 1.0)
+        raw = (span - min(0.0, float(d.min()))) / 70
+        wdt = next((v for v in (0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10000)
+                    if v >= raw), 10000)
+        lo = np.floor(min(0.0, float(d.min())) / wdt) * wdt
+        cnt, edges = np.histogram(d, bins=np.arange(lo, span + wdt, wdt))
+        m = cnt > 0
+        bars.setOpts(x=(edges[:-1][m] + wdt / 2), height=np.log10(cnt[m]) + 1, width=wdt * 0.9)
+        plot.setYRange(0, np.log10(cnt.max()) + 1.3, padding=0)
+
+    def _lat_collect_chunks(self):
+        """The chunk table of the worker (recording time of every chunk), read up to now."""
+        rows = self.worker.chunks[self._lat_pos:]
+        self._lat_pos += len(rows)
+        for s0, e0, idx, t0, fname in rows:
+            end = t0 + (e0 - s0) / SAMPLING_RATE
+            c = self._lat_chunks.get(idx)
+            self._lat_chunks[idx] = (fname, t0 if c is None else c[1], end)
+
+    def _lat_controls(self, gen, csv_slot, png_slot, csv_name):
+        """Generate / Update / status / CSV / PNG row of a latency page."""
+        ctl = QtWidgets.QHBoxLayout()
+        g = self._button("▶  Generate report", gen, tip="Report of the chunk files analysed so far")
+        u = self._button("⟳  Update", gen, tip="Make the report again, with the chunk files analysed since")
+        u.setVisible(False)
+        c = self._button("💾  CSV", csv_slot, tip=f"Per-chunk table -> {csv_name}")
+        p = self._button("💾  PNG", png_slot, tip="Save the report as PNG")
+        for b in (c, p):
+            b.setEnabled(False)
+        ctl.addWidget(g)
+        ctl.addWidget(u)
+        status = QtWidgets.QLabel("")
+        status.setObjectName("muted")
+        status.setWordWrap(True)
+        ctl.addWidget(status, 1)
+        ctl.addWidget(c)
+        ctl.addWidget(p)
+        return ctl, g, u, c, p, status
+
+    @staticmethod
+    def _lat_placeholder():
+        ph = QtWidgets.QLabel("Click  ▶ Generate report  to make the report from the chunk files analysed so far.\n"
+                              "It stays as it is until you click  ⟳ Update.")
+        ph.setObjectName("muted")
+        ph.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        ph.setStyleSheet("QLabel { border:1px dashed #c9ced6; border-radius:6px; }")
+        return ph
 
     def _build_nas_latency_page(self):
         page = QtWidgets.QWidget()
@@ -2242,32 +2388,12 @@ class TDiFCWindow:
         outer = QtWidgets.QVBoxLayout(page)
         outer.setContentsMargins(4, 8, 4, 4)
         outer.setSpacing(6)
-        ctl = QtWidgets.QHBoxLayout()
-        self._lat_gen_btn = self._button("▶  Generate report", self._latency_generate,
-                                         tip="Report of the chunk files analysed so far")
-        self._lat_upd_btn = self._button("⟳  Update", self._latency_generate,
-                                         tip="Make the report again, with the chunk files analysed since")
-        self._lat_upd_btn.setVisible(False)
-        self._lat_csv_btn = self._button("💾  CSV", self._save_latency_csv, tip="Per-chunk table -> latency_daq_nas.csv")
-        self._lat_png_btn = self._button("💾  PNG", self._save_latency_png, tip="Save the report as PNG")
-        for b in (self._lat_csv_btn, self._lat_png_btn):
-            b.setEnabled(False)
-        for b in (self._lat_gen_btn, self._lat_upd_btn):
-            ctl.addWidget(b)
-        self._lat_status = QtWidgets.QLabel("")
-        self._lat_status.setObjectName("muted")
-        self._lat_status.setWordWrap(True)
-        ctl.addWidget(self._lat_status, 1)
-        ctl.addWidget(self._lat_csv_btn)
-        ctl.addWidget(self._lat_png_btn)
+        ctl, self._lat_gen_btn, self._lat_upd_btn, self._lat_csv_btn, self._lat_png_btn, self._lat_status = \
+            self._lat_controls(self._latency_generate, self._save_latency_csv, self._save_latency_png,
+                               "latency_daq_nas.csv")
         outer.addLayout(ctl)
         self._lat_stack = QtWidgets.QStackedWidget()
-        ph = QtWidgets.QLabel("Click  ▶ Generate report  to make the report from the chunk files analysed so far.\n"
-                              "It stays as it is until you click  ⟳ Update.")
-        ph.setObjectName("muted")
-        ph.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        ph.setStyleSheet("QLabel { border:1px dashed #c9ced6; border-radius:6px; }")
-        self._lat_stack.addWidget(ph)
+        self._lat_stack.addWidget(self._lat_placeholder())
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
@@ -2285,10 +2411,7 @@ class TDiFCWindow:
         self._lat_p_delay.addItem(pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen("#888888", width=1)))
         lay.addWidget(w)
         lay.addWidget(self._section("Distribution of the delay", "chunk files per bin, log scale"))
-        w, self._lat_p_hist = self._lat_plot("delay (ms)", "chunk files")
-        self._lat_bars = pg.BarGraphItem(x=[], height=[], width=1, brush=pg.mkBrush("#5a8fd8"), pen=pg.mkPen("#ffffff"))
-        self._lat_p_hist.addItem(self._lat_bars)
-        self._lat_p_hist.getAxis("left").setTicks([[(k + 1, f"{10 ** k:g}") for k in range(7)], []])
+        w, self._lat_p_hist, self._lat_bars = self._lat_hist_plot("delay (ms)", "#5a8fd8")
         lay.addWidget(w)
         lay.addWidget(self._section("Time between files arriving on the NAS", "from one chunk file to the next"))
         w, self._lat_p_step = self._lat_plot("recording time (h)", "time to the previous file (s)")
@@ -2315,12 +2438,7 @@ class TDiFCWindow:
     def _latency_generate(self):
         """Report button: the header and NAS times of the chunk files analysed so far (recorded while
         they were loaded, no extra reads); drawn once, until the next Update."""
-        rows = self.worker.chunks[self._lat_pos:]
-        self._lat_pos += len(rows)
-        for s0, e0, idx, t0, fname in rows:
-            end = t0 + (e0 - s0) / SAMPLING_RATE
-            c = self._lat_chunks.get(idx)
-            self._lat_chunks[idx] = (fname, t0 if c is None else c[1], end)
+        self._lat_collect_chunks()
         times = {k: (c[0],) + FILE_TIMES.get(c[0], (None, None)) for k, c in self._lat_chunks.items()}
         self._lat_gen_btn.setVisible(False)
         self._lat_upd_btn.setVisible(True)
@@ -2334,13 +2452,7 @@ class TDiFCWindow:
         if a["delay_ms"] is not None:
             d = a["delay_ms"]
             self._lat_sc_delay.setData(a["hours"], d)
-            span = max(float(d.max()), 1.0)
-            raw = span / 70
-            wdt = next((v for v in (0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000) if v >= raw), 1000)
-            cnt, edges = np.histogram(d, bins=np.arange(min(0.0, float(d.min())), span + wdt, wdt))
-            m = cnt > 0
-            self._lat_bars.setOpts(x=(edges[:-1][m] + wdt / 2), height=np.log10(cnt[m]) + 1, width=wdt * 0.9)
-            self._lat_p_hist.setYRange(0, np.log10(cnt.max()) + 1.3, padding=0)
+            self._lat_hist(self._lat_bars, self._lat_p_hist, d)
         else:
             self._lat_sc_delay.setData([], [])
             self._lat_bars.setOpts(x=[], height=[])
@@ -2366,14 +2478,188 @@ class TDiFCWindow:
             log_app.error("Save latency table failed: %s", e)
 
     def _save_latency_png(self):
+        self._save_body_png(self._lat_body, "latency_daq_nas.png")
+
+    def _save_body_png(self, body, name):
         path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            None, "Save latency report", os.path.join(self.out_dir, "latency_daq_nas.png"), "PNG (*.png)")
+            None, "Save latency report", os.path.join(self.out_dir, name), "PNG (*.png)")
         if path:
             try:
-                self._lat_body.grab().save(path)
+                body.grab().save(path)
                 log_app.info("Latency report saved to %s", path)
             except Exception as e:
                 log_app.error("Save latency report failed: %s", e)
+
+    # NAS -> app page: orange (the DAQ laptop -> NAS page is blue)
+    LAT_APP_RGB = (230, 126, 34)
+    LAT_APP_SECTIONS = (
+        ("visibility", "Visibility delay", "on the NAS → this computer can see it", "delay (ms)"),
+        ("polling", "Polling delay", "this computer can see it → the app finds it", "delay (ms)"),
+        ("read", "Read time", "the app starts loading → data in memory", "read time (ms)"),
+    )
+
+    def _build_app_latency_page(self):
+        page = QtWidgets.QWidget()
+        page.setObjectName("sidepage")
+        outer = QtWidgets.QVBoxLayout(page)
+        outer.setContentsMargins(4, 8, 4, 4)
+        outer.setSpacing(6)
+        ctl, self._la_gen_btn, self._la_upd_btn, self._la_csv_btn, self._la_png_btn, self._la_status = \
+            self._lat_controls(self._app_latency_generate, self._save_app_latency_csv,
+                               lambda: self._save_body_png(self._la_body, "latency_nas_app.png"),
+                               "latency_nas_app.csv")
+        outer.addLayout(ctl)
+        self._la_stack = QtWidgets.QStackedWidget()
+        self._la_stack.addWidget(self._lat_placeholder())
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        body = QtWidgets.QWidget()
+        body.setObjectName("sidepage")
+        lay = QtWidgets.QVBoxLayout(body)
+        lay.setContentsMargins(0, 0, 6, 0)
+        lay.setSpacing(6)
+        self._la_body = body
+        r, g, b = self.LAT_APP_RGB
+        brush, pen = pg.mkBrush(r, g, b, 170), pg.mkPen(None)
+        self._la = {}
+        self._la_live = QtWidgets.QLabel("")              # why visibility / polling are not shown
+        self._la_live.setObjectName("muted")
+        self._la_live.setWordWrap(True)
+        self._la_live.setVisible(False)
+        lay.addWidget(self._la_live)
+        for key, title, hint, ylab in self.LAT_APP_SECTIONS:
+            head = self._section(title, hint)
+            lay.addWidget(head)
+            summary = QtWidgets.QLabel("")
+            summary.setObjectName("muted")
+            summary.setWordWrap(True)
+            lay.addWidget(summary)
+            w, p = self._lat_plot("recording time (h)", ylab, 190)
+            sc = pg.ScatterPlotItem(size=4, pen=pen, brush=brush)
+            p.addItem(sc)
+            p.addItem(pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen("#888888", width=1)))
+            lay.addWidget(w)
+            wh, ph, bars = self._lat_hist_plot(ylab, "#%02x%02x%02x" % (r, g, b), 170, "chunks")
+            lay.addWidget(wh)
+            self._la[key] = dict(head=head, sum=summary, p=p, sc=sc, ph=ph, bars=bars, plots=(w, wh))
+        note = QtWidgets.QLabel(
+            "Only while a scan is running: real-time or offline-then-real-time mode, DiDAQ chunks "
+            "(F1/<name>_F1_<n>.mat, up to 30 s each) that arrive while the app runs. "
+            "Visibility: from the time the NAS finished writing the chunk's last file (its modified time, NAS "
+            "clock) to the moment this computer first sees it; a watcher checks the next chunks every "
+            f"{nas_app_latency.WATCH_EVERY_S * 1e3:.0f} ms and keeps a folder watch on F1, so the Mac sees new "
+            "files at once (below 0: seen while the NAS was still writing it; the app then waits until "
+            "it is complete). The NAS clock is read every "
+            f"{nas_app_latency.CLOCK_EVERY_S // 60:.0f} min from its file server (read-only), so both times are on "
+            "this computer's clock. "
+            "Polling: from the watcher seeing the chunk to the app finding it (the watcher wakes the app; "
+            f"it also looks every {POLL_SECS:g} s); only chunks the app was waiting for (±20 ms). "
+            "Read: from the start of loading the chunk to its data in memory, all fiber files.")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        self._la_clock = QtWidgets.QLabel("")
+        self._la_clock.setObjectName("muted")
+        self._la_clock.setWordWrap(True)
+        lay.addWidget(self._la_clock)
+        lay.addStretch()
+        scroll.setWidget(body)
+        self._la_stack.addWidget(scroll)
+        outer.addWidget(self._la_stack, 1)
+        return page
+
+    @staticmethod
+    def _fmt_ms(v):
+        return f"{v:,.0f} ms" if abs(v) >= 100 else f"{v:.1f} ms"
+
+    def _app_latency_generate(self):
+        """Report button of the NAS -> app page: the times recorded so far; drawn once, until Update."""
+        self._lat_collect_chunks()
+        a = nas_app_latency.analyse(nas_app_latency.LOG.snapshot(), dict(self._lat_chunks))
+        self._la_result = a
+        self._la_gen_btn.setVisible(False)
+        self._la_upd_btn.setVisible(True)
+        if a is None:
+            self._la_status.setText("No chunk file read yet")
+            return
+        self._la_status.setText(f"Report of {a['n_chunks']:,} chunks (up to chunk {a['last']}), made at "
+                                f"{time.strftime('%H:%M:%S')}")
+        notes = a["notes"]
+        folder = isinstance(getattr(self.worker.src, "impl", None), FolderSource)
+        for key, *_ in self.LAT_APP_SECTIONS:
+            s, w = a[key], self._la[key]
+            st = s["stats"]
+            if st["n"]:
+                w["sc"].setData(s["hours"], s["ms"])
+                self._lat_hist(w["bars"], w["ph"], s["ms"])
+                text = (f"{st['n']:,} chunks · median {self._fmt_ms(st['median'])} · 95 % below "
+                        f"{self._fmt_ms(st['p95'])} · max {self._fmt_ms(st['max'])}")
+            else:
+                w["sc"].setData([], [])
+                w["bars"].setOpts(x=[], height=[])
+                if self.worker.analysis == "offline":
+                    text = "Offline analysis: no new chunk arrives, nothing to time"
+                elif folder:
+                    text = "Needs the DiDAQ layout (F1/<name>_F1_<n>.mat): the next file's name is not known"
+                elif key == "visibility" and a["polling"]["stats"]["n"] and not a["clock"]:
+                    text = f"The NAS clock is not known: {notes.get('clock', 'not read yet')}"
+                elif a["not_watched"]:
+                    text = (f"No new chunk has arrived while the app was running: all {a['not_watched']:,} chunks "
+                            f"analysed were already saved (a finished recording, or the app is still catching up). "
+                            f"This needs a recording in progress.")
+                else:
+                    text = "No new chunk has arrived while the app was running yet"
+            if key == "read":
+                pr = s["parts"]
+                text += (f"\nMedian per chunk: file details {self._fmt_ms(pr['stat'])} · waiting "
+                         f"{self._fmt_ms(pr['wait'])} · download {self._fmt_ms(pr['download'])} "
+                         f"({s['bytes'] / 1024:,.0f} KB) · unpacking {self._fmt_ms(pr['unpack'])}")
+            elif key == "visibility" and a["not_watched"] and st["n"]:
+                text += f"\n{a['not_watched']:,} chunks were already saved when the app reached them (not counted)"
+            elif key == "polling" and a["not_waited"]:
+                text += (f"\n{a['not_waited']:,} chunks the app was not waiting for (busy with the one before, "
+                         f"or paused): not counted")
+            w["sum"].setText(text)
+            for pw in w["plots"]:                             # no data: only the text, no empty plots
+                pw.setVisible(bool(st["n"]))
+            for p in (w["p"], w["ph"]):
+                p.enableAutoRange(x=True, y=p is w["p"])
+        # visibility and polling: only for a scan in progress (new 10-s chunks arriving in F1)
+        live = bool(a["visibility"]["stats"]["n"] or a["polling"]["stats"]["n"])
+        for key in ("visibility", "polling"):
+            w = self._la[key]
+            w["head"].setVisible(live)
+            w["sum"].setVisible(live)
+            if not live:
+                for pw in w["plots"]:
+                    pw.setVisible(False)
+        if self.worker.analysis == "offline":
+            why = "the app runs in offline mode (they are measured in real-time and offline-then-real-time mode)"
+        elif folder:
+            why = "this folder has no DiDAQ chunks (F1/<name>_F1_<n>.mat), so no new 10-s chunk is expected"
+        else:
+            why = ("no new 10-s chunk has arrived in F1 since the app started"
+                   + (f" ({a['not_watched']:,} chunks were already saved: a finished scan, or the app is "
+                      f"still catching up)" if a["not_watched"] else ""))
+        self._la_live.setText("Visibility and polling delays are shown only while a scan is running "
+                              f"(new 10-s chunks arriving in F1). Not shown: {why}.")
+        self._la_live.setVisible(not live)
+        self._la_clock.setText(" · ".join(v for k, v in sorted(notes.items()) if k == "clock") if live else "")
+        for b in (self._la_csv_btn, self._la_png_btn):
+            b.setEnabled(True)
+        self._la_stack.setCurrentIndex(1)
+
+    def _save_app_latency_csv(self):
+        a = self._la_result
+        if a is None:
+            return
+        path = os.path.join(self.out_dir, "latency_nas_app.csv")
+        try:
+            nas_app_latency.write_csv(path, a)
+            log_app.info("Latency table saved to %s", path)
+        except Exception as e:
+            log_app.error("Save latency table failed: %s", e)
 
     def _build_clearance_tab(self):
         page = QtWidgets.QWidget()
@@ -2733,6 +3019,7 @@ class TDiFCWindow:
             return TRACE_Y_MAX * 0.5
         a, b = np.searchsorted(tb, [t - HIGHLIGHT_W / 2, t + HIGHLIGHT_W / 2])
         seg = self._buf.ch(0)[a:max(b, a + 1)]
+        seg = seg[np.isfinite(seg)]                              # not the gap points (missing data)
         return float(seg.max()) if len(seg) else TRACE_Y_MAX * 0.5
 
     def _add_candidate(self, c):
@@ -2807,7 +3094,7 @@ class TDiFCWindow:
             self._curves = [self.trace.plot(pen=pg.mkPen(self.CH_COLORS[ch], width=TRACE_PEN_WIDTH), antialias=False,
                                             name=f"Ch{ch + 1}") for ch in range(2)]
         for ch, crv in enumerate(self._curves):
-            crv.setData(tb, self._buf.ch(ch), skipFiniteCheck=True)
+            crv.setData(tb, self._buf.ch(ch), connect="finite", skipFiniteCheck=True)
         if not self._user_panned and len(tb):
             t_end = float(tb[-1])
             self.trace.setXRange(t_end - WINDOW_SECS, t_end, padding=0)
