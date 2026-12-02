@@ -2,7 +2,7 @@
 tdifc_app_desktop.py
 --------------------
 Desktop version of tdifc_app.py (same analysis and window), made to be packaged as a macOS app
-(build_mac.sh -> "dist/t-DiFC Live v6.app"). Differences to tdifc_app.py:
+(build_mac.sh -> "dist/t-DiFC Live v7.app"). Differences to tdifc_app.py:
   - started without --save_dir / --exp_name (double-click on the app), a start-up window asks for
     the experiment folder, the analysis mode, the results folder and the advanced options
     (remembered for the next start);
@@ -20,7 +20,7 @@ Architecture:
                      segmentation, background removal and adaptive-threshold peak detection)
                      and scores every candidate with the 5-seed ensemble; writes every
                      candidate to results/<exp_name>/candidates.csv
-  - GUI main thread: drains a queue every 500 ms and updates the plots
+  - GUI main thread: drains a queue every 100 ms (GUI_REFRESH_MS) and updates the plots
 
 Input (as DiDAQ writes it):  <save_dir>/<exp_name>/F<k>/<exp_name>_F<k>_<n>.mat, n = 1, 2, ...
   each with `data` (samples x channels, mV) and `time` (s). Ch1 / Ch2 are the first two
@@ -59,7 +59,7 @@ NAS:
 """
 
 # ── Standard library ──────────────────────────────────────────────────────────
-import os, re, io, sys, csv, json, html, time, bisect, signal, argparse
+import os, re, io, sys, csv, json, html, time, bisect, signal, argparse, subprocess
 import multiprocessing
 if __name__ == "__main__":
     # In the packaged app, Python starts helper processes (e.g. multiprocessing's resource tracker)
@@ -86,7 +86,7 @@ from tdifc import streaming
 from tdifc.streaming import looks_pulsed
 from tdifc import peak_detection as pkd, scan_preprocessing as scp, spectral as spc
 from tdifc import signal_functions as sigf
-from tdifc import nas_latency, nas_app_latency
+from tdifc import nas_latency, nas_app_latency, app_latency
 
 # ─────────────────────────────────────────────────────────────────────────────
 # LOGGING
@@ -131,6 +131,7 @@ COLOR_ARTIFACT       = "#8c8c8c"     # artifact / rejected candidate: trace high
 PULSE_ZOOM_MARGIN    = 2        # s shown on each side of a pulse clicked in a zoomed-out trace
 TRACE_PEN_WIDTH      = 1        # px; a 2-px antialiased pen makes every repaint ~40x slower
 POLL_SECS            = 1.0      # how often the worker looks for the next chunk file
+GUI_REFRESH_MS       = 100      # how often the window takes new results from the worker (was 500)
 RT_SLICE_SECS        = 10       # real time: a longer file (e.g. chunks stitched together) is fed in 10-s slices
 TIME_GAP_SECS        = 0.05     # a step of more than this in a file's `time` vector is a gap (pause, lost data)
 GAP_TIMEOUT_SECS     = 60       # a missing chunk is skipped after this long if later ones exist
@@ -148,7 +149,7 @@ CLEARANCE_BIN_MIN    = 5        # default bin size of the clearance plot (min); 
 CLEARANCE_SKIP_MIN   = 0        # default: first X min left out of the exponential fit (still plotted)
 
 MODEL_PATH           = paths.MODEL_PATH
-APP_NAME             = "t-DiFC Live v6"
+APP_NAME             = "t-DiFC Live v7"
 RESULTS_HOME         = os.path.join(os.path.expanduser("~"), "Documents", "t-DiFC results")   # desktop default
 PROB_THRESHOLD       = var.cut_off   # replaced by the cut-off stored in the model file
 DEFAULT_REL_THRESH   = var.rel_thresh[0]   # peak threshold (x background std) the model was trained with
@@ -1063,9 +1064,12 @@ class Worker(threading.Thread):
         except ChunkReadError as e:
             self._read_error(idx, e)
             return
+        t_loaded = time.time()
         self._y_check(idx, ch1, ch2)
         n, step = len(ch1), int(RT_SLICE_SECS * SAMPLING_RATE)
         n_sl = int(np.ceil(n / step)) if n > 1.5 * step else 1
+        if n_sl == 1:                               # Latency tab, App -> screen: whole chunks only
+            app_latency.mark(idx, "read", t_loaded)
         if n_sl > 1:
             log_scan.info("%s: %.2f h in one file - analysed in %d slices of %d s", names[0],
                           n / SAMPLING_RATE / 3600, n_sl, RT_SLICE_SECS)
@@ -1095,6 +1099,7 @@ class Worker(threading.Thread):
         time0 = float(t_disp[0])
         streaming.add_chunk(self.stream, ch1, ch2)
         res = streaming.analyse(self.stream)
+        app_latency.mark(idx, "analysed")
         t_plot, d_plot = display_chunk(t_disp, np.stack([ch1, ch2], 1), self.stream["mode"], self.stream["otsu"])
         cands = []
         if len(res["peaks"]):
@@ -1105,6 +1110,10 @@ class Worker(threading.Thread):
                         time.time() - t_start, int((probs >= self.cut_off).sum()))
             cands = self._record(res["peaks"], probs, res["raw"], res["edge"], res["mode"], "real-time",
                                  als=als)
+        app_latency.mark(idx, "scored", n_candidates=len(cands))
+        if cands:                                   # their wait: peak -> end of the signal analysed now
+            app_latency.candidates(idx, [c["t"] for c in cands], float(t_disp[-1]) + 1 / SAMPLING_RATE,
+                                   [c["prob"] for c in cands])
         summary = self._write_summary(idx, res["mode"], res["otsu"])
         rt = getattr(self, "_rt_saved", None)              # --analysis real-time: the saved part's progress
         if rt and rt[1]:
@@ -1135,6 +1144,7 @@ class Worker(threading.Thread):
         if not res["buffering"]:
             for msg in self._held:
                 PLOT_QUEUE.put(msg)
+                app_latency.mark(msg["chunk"], "queued")
             self._held = []
 
 
@@ -1430,7 +1440,7 @@ class TDiFCWindow:
 
         self._timer = QtCore.QTimer()
         self._timer.timeout.connect(self._drain)
-        self._timer.start(500)
+        self._timer.start(GUI_REFRESH_MS)
 
     # -------------------------------------------------------------- layout ---
     def _button(self, text, slot=None, tip="", checkable=False, extra="", height=26):
@@ -1522,8 +1532,43 @@ class TDiFCWindow:
             tip="Stop reading new data (the DAQ keeps saving it); Resume catches up, nothing is lost",
             extra="QPushButton:checked { background:#fde2c8; border:1px solid #d9822b; color:#111111; }")
         self._pause_btn.setFixedWidth(110)
+        new_btn = self._button("📂  New scan…", self._new_scan, height=30,
+                               tip="Choose another scan: this analysis goes on until you confirm the new one")
+        hl.addWidget(new_btn)
         hl.addWidget(self._pause_btn)
         return head
+
+    def _new_scan(self):
+        """Choose another scan in the start-up window. Cancel: nothing changes. OK + confirm: this
+        analysis stops and the app starts again on the new scan (a fresh start: nothing of this scan,
+        e.g. its queues or latency logs, is carried over)."""
+        fresh = argparse.Namespace(save_dir=None, exp_name=None, out_dir=None, analysis=DEFAULT_ANALYSIS,
+                                   analysis_given=False, mode="auto", n_fibers=None, cut_off=None, rel_thresh=None)
+        dlg = LaunchDialog(fresh, QtCore.QSettings("t-DiFC", "tdifc_app"))
+        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
+            return                                         # cancelled: this analysis goes on
+        c = dlg.choice
+        if os.path.abspath(c["out_dir"]) == os.path.abspath(self.out_dir):
+            keep = (f"The new scan uses the same results folder:\n{c['out_dir']}\n\ncandidates.csv, summary.json "
+                    f"and tdifc_app.log there will be replaced (review.csv is kept).")
+        else:
+            keep = f"The results of {self.exp_name} stay in:\n{self.out_dir}"
+        ask = QtWidgets.QMessageBox.question(None, APP_NAME, f"Stop the analysis of {self.exp_name} and start "
+                                                             f"{c['exp_name']}?\n\n{keep}")
+        if ask != QtWidgets.QMessageBox.StandardButton.Yes:
+            return
+        cli = ["--folder", c["root"], "--exp_name", c["exp_name"], "--out_dir", c["out_dir"],
+               "--analysis", c["analysis"], "--mode", c["mode"], "--rel_thresh", f"{c['rel_thresh']:g}",
+               "--y_min", f"{c['y_min']:g}", "--y_max", f"{c['y_max']:g}"]
+        if c["n_fibers"]:
+            cli += ["--n_fibers", str(c["n_fibers"])]
+        if c["cut_off"]:
+            cli += ["--cut_off", f"{c['cut_off']:g}"]
+        log_app.info("new scan chosen: %s - this analysis stops, the app starts again", c["root"])
+        self.worker.stop_event.set()
+        self.worker.join(timeout=5)                         # let it finish the file it is writing
+        start_app(cli)
+        QtWidgets.QApplication.quit()
 
     def _build_signal_card(self):
         self._mag_btn = self._button("🔍  Magnifier", self._toggle_magnifier, checkable=True,
@@ -2291,7 +2336,7 @@ class TDiFCWindow:
     # -------------------------------------------------------------- latency ---
     def _build_latency_tab(self):
         """Latency tab: sub-tabs per stage: DAQ laptop -> NAS (tdifc/nas_latency.py), NAS -> app
-        (tdifc/nas_app_latency.py)."""
+        (tdifc/nas_app_latency.py), App -> screen (tdifc/app_latency.py)."""
         page = QtWidgets.QWidget()
         page.setObjectName("sidepage")
         lay = QtWidgets.QVBoxLayout(page)
@@ -2300,8 +2345,10 @@ class TDiFCWindow:
         self._lat_tabs.setDocumentMode(True)
         self._lat_tabs.addTab(self._build_nas_latency_page(), "DAQ laptop → NAS")
         self._lat_tabs.addTab(self._build_app_latency_page(), "NAS → app")
+        self._lat_tabs.addTab(self._build_screen_latency_page(), "App → screen")
         lay.addWidget(self._lat_tabs)
         self._lat_chunks, self._lat_pos, self._lat_result, self._la_result = {}, 0, None, None
+        self._ls_result = None
         return page
 
     @staticmethod
@@ -2663,6 +2710,154 @@ class TDiFCWindow:
         except Exception as e:
             log_app.error("Save latency table failed: %s", e)
 
+    # App -> screen page: green (DAQ laptop -> NAS blue, NAS -> app orange)
+    LAT_SCREEN_RGB = (0, 138, 23)
+    LAT_SCREEN_SECTIONS = (
+        ("wait", "Waiting for signal", "per candidate: its peak → the end of the chunk that lets it be "
+                                       "analysed (recording time)", "wait (s)"),
+        ("processing", "Processing", "data in memory → background, threshold, candidates and windows",
+         "time (ms)"),
+        ("scoring", "Scoring", "the model on the candidates, the trace points, candidates.csv", "time (ms)"),
+        ("holding", "Holding", "→ handed to the window (first minute; continuous laser: the 60-s buffer)",
+         "time (s)"),
+        ("display", "Display", "handed to the window → redrawn on the screen", "time (ms)"),
+    )
+
+    def _build_screen_latency_page(self):
+        page = QtWidgets.QWidget()
+        page.setObjectName("sidepage")
+        outer = QtWidgets.QVBoxLayout(page)
+        outer.setContentsMargins(4, 8, 4, 4)
+        outer.setSpacing(6)
+        ctl, self._ls_gen_btn, self._ls_upd_btn, self._ls_csv_btn, self._ls_png_btn, self._ls_status = \
+            self._lat_controls(self._screen_latency_generate, self._save_screen_latency_csv,
+                               lambda: self._save_body_png(self._ls_body, "latency_app_screen.png"),
+                               "latency_app_screen.csv")
+        outer.addLayout(ctl)
+        self._ls_stack = QtWidgets.QStackedWidget()
+        self._ls_stack.addWidget(self._lat_placeholder())
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        body = QtWidgets.QWidget()
+        body.setObjectName("sidepage")
+        lay = QtWidgets.QVBoxLayout(body)
+        lay.setContentsMargins(0, 0, 6, 0)
+        lay.setSpacing(6)
+        self._ls_body = body
+        r, g, b = self.LAT_SCREEN_RGB
+        brush, pen = pg.mkBrush(r, g, b, 170), pg.mkPen(None)
+        self._ls_top = QtWidgets.QLabel("")               # total per candidate, which chunks are counted
+        self._ls_top.setWordWrap(True)
+        lay.addWidget(self._ls_top)
+        self._ls = {}
+        for key, title, hint, ylab in self.LAT_SCREEN_SECTIONS:
+            lay.addWidget(self._section(title, hint))
+            summary = QtWidgets.QLabel("")
+            summary.setObjectName("muted")
+            summary.setWordWrap(True)
+            lay.addWidget(summary)
+            w, p = self._lat_plot("recording time (h)", ylab, 190)
+            sc = pg.ScatterPlotItem(size=4, pen=pen, brush=brush)
+            p.addItem(sc)
+            p.addItem(pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen("#888888", width=1)))
+            lay.addWidget(w)
+            wh, ph, bars = self._lat_hist_plot(ylab, "#%02x%02x%02x" % (r, g, b), 170,
+                                               "candidates" if key == "wait" else "chunks")
+            lay.addWidget(wh)
+            self._ls[key] = dict(sum=summary, p=p, sc=sc, ph=ph, bars=bars, plots=(w, wh))
+        note = QtWidgets.QLabel(
+            "All times are this computer's clock (no clock offset). Per chunk: read = its data in memory; "
+            "analysed = background removal, threshold, candidates and windows done; scored = the model has "
+            "scored its candidates, the trace points are made and the candidates written; queued = handed to "
+            "the window (a chunk held while the analysis waits for more signal is handed over with the chunk "
+            "that completes it); shown = the window has applied it, redrawn the plots and is free again "
+            f"(it looks for new results every {GUI_REFRESH_MS} ms; the display then shows the plots at its next "
+            "refresh, at most one frame, not measured). Waiting for signal: from the peak to the end of the "
+            "chunk with which the candidate is reported (pulsed laser: the laser-ON segment ended; continuous: "
+            "the 60-s buffer was full), from sample numbers. Only real-time chunks that arrived while the app "
+            "was waiting for them are counted (saved chunks are analysed back to back and queue up); a file "
+            "fed in 10-s slices is not timed.")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        lay.addStretch()
+        scroll.setWidget(body)
+        self._ls_stack.addWidget(scroll)
+        outer.addWidget(self._ls_stack, 1)
+        return page
+
+    @staticmethod
+    def _fmt_t(ms):
+        """A duration given in ms: in s from 10 s up."""
+        return f"{ms / 1e3:,.1f} s" if abs(ms) >= 1e4 else TDiFCWindow._fmt_ms(ms)
+
+    def _screen_latency_generate(self):
+        """Report button of the App -> screen page: the times recorded so far; drawn once, until Update."""
+        self._lat_collect_chunks()
+        live = {k: v[1] for k, v in nas_app_latency.LOG.snapshot()["seen"].items()}
+        a = app_latency.analyse(app_latency.snapshot(), dict(self._lat_chunks), live)
+        self._ls_result = a
+        self._ls_gen_btn.setVisible(False)
+        self._ls_upd_btn.setVisible(True)
+        if a is None:
+            self._ls_status.setText("No chunk analysed in real time and shown yet")
+            return
+        self._ls_status.setText(f"Report of {a['n_done']:,} chunks (up to chunk {a['last']}), made at "
+                                f"{time.strftime('%H:%M:%S')}")
+        counted = (f"Counted: the {a['n_live']:,} chunks that arrived while the app was waiting for them."
+                   if a["n_live"] else
+                   "No chunk has arrived while the app was waiting for it (saved data, or a finished recording): "
+                   "these are chunks analysed back to back, which queue up - the holding and display times are "
+                   "longer than for a scan in progress.")
+        tot = a["total"]
+        self._ls_top.setText(
+            (f"<b>Per candidate, in the app:</b> median {self._fmt_t(tot['median'] * 1e3)} · 95 % below "
+             f"{self._fmt_t(tot['p95'] * 1e3)} · max {self._fmt_t(tot['max'] * 1e3)} (waiting for signal + "
+             f"read → shown of the chunk that reports it). " if tot["n"] else "No candidate yet. ") + counted)
+        for key, *_ in self.LAT_SCREEN_SECTIONS:
+            w = self._ls[key]
+            if key == "wait":
+                s, x, y = a["wait"], a["wait"]["hours"], a["wait"]["s"]
+            else:
+                s, x, y = a[key], a[key]["hours"], a[key]["ms"]
+                if key == "holding":                          # up to ~50 s: plotted in s
+                    y = y / 1e3
+            st = s["stats"]
+            if st["n"]:
+                w["sc"].setData(x, y)
+                self._lat_hist(w["bars"], w["ph"], y)
+                f = (lambda v: f"{v:.1f} s") if key == "wait" else self._fmt_t
+                text = (f"{st['n']:,} {'candidates' if key == 'wait' else 'chunks'} · median {f(st['median'])} · "
+                        f"95 % below {f(st['p95'])} · max {f(st['max'])}")
+                if key == "display":
+                    pr = s["parts"]
+                    text += (f"\nMedian: waiting for the window's next look {self._fmt_ms(pr['refresh_wait'])} · "
+                             f"applying and redrawing {self._fmt_ms(pr['redraw'])}")
+            else:
+                w["sc"].setData([], [])
+                w["bars"].setOpts(x=[], height=[])
+                text = "No candidate in the chunks counted" if key == "wait" else "No chunk"
+            w["sum"].setText(text)
+            for pw in w["plots"]:                             # no data: only the text, no empty plots
+                pw.setVisible(bool(st["n"]))
+            for p in (w["p"], w["ph"]):
+                p.enableAutoRange(x=True, y=p is w["p"])
+        for b in (self._ls_csv_btn, self._ls_png_btn):
+            b.setEnabled(True)
+        self._ls_stack.setCurrentIndex(1)
+
+    def _save_screen_latency_csv(self):
+        a = self._ls_result
+        if a is None:
+            return
+        path = os.path.join(self.out_dir, "latency_app_screen.csv")
+        try:
+            app_latency.write_csv(path, a)
+            log_app.info("Latency tables saved to %s (+ _candidates.csv)", path)
+        except Exception as e:
+            log_app.error("Save latency table failed: %s", e)
+
     def _build_clearance_tab(self):
         page = QtWidgets.QWidget()
         page.setObjectName("sidepage")
@@ -2950,7 +3145,7 @@ class TDiFCWindow:
     # --------------------------------------------------------------- update ---
     def _drain(self):
         """Apply every queued update (a backlog at start-up is caught up quickly), then redraw once."""
-        n, t0 = 0, time.time()
+        n, t0, shown = 0, time.time(), []
         while time.time() - t0 < 0.1:                  # short: a click never waits long behind a backlog
             try:
                 p = PLOT_QUEUE.get_nowait()
@@ -2985,10 +3180,14 @@ class TDiFCWindow:
                     self._waiting = p["waiting_s"]
                     self._update_status()
                 continue
+            app_latency.mark(p["chunk"], "refresh")      # Latency tab, App -> screen
+            shown.append(p["chunk"])
             self._apply(p)
             n += 1
         if n:
             self._redraw()
+            # shown: when the event loop is free again after the redraw (Qt paints in between)
+            QtCore.QTimer.singleShot(0, lambda ks=shown: [app_latency.mark(k, "shown") for k in ks])
 
     def _auto_y_max(self, peak):
         """The signal at the start goes above the trace's y limit: raise the limit to it + margin."""
@@ -3172,6 +3371,16 @@ class TDiFCWindow:
 
 
 EXP_NAME_RE = re.compile(r"^\d{6}-")             # experiment names start with the date, e.g. 250723-BCMM2_MM-CFSE
+
+
+def start_app(cli):
+    """Start another copy of this app with these command-line options (New scan…). The packaged app:
+    a new instance of the .app; run as a script: the same Python and script."""
+    if getattr(sys, "frozen", False) and ".app/" in sys.executable:
+        bundle = sys.executable.split(".app/")[0] + ".app"
+        subprocess.Popen(["open", "-n", bundle, "--args"] + cli)
+    else:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__)] + cli)
 
 
 class LaunchDialog(QtWidgets.QDialog):
