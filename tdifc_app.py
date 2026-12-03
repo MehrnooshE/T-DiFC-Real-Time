@@ -1323,6 +1323,24 @@ class FixedPlotWidget(pg.PlotWidget):
         ev.accept()
 
 
+def pie_pixmap(values, colors, size=150):
+    """A pie chart of these values (shares of their sum) as a pixmap, for a QLabel."""
+    pm = QtGui.QPixmap(size * 2, size * 2)
+    pm.setDevicePixelRatio(2)
+    pm.fill(QtCore.Qt.GlobalColor.transparent)
+    p = QtGui.QPainter(pm)
+    p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+    p.setPen(QtGui.QPen(QtGui.QColor("#ffffff"), 1.5))
+    total, start = float(sum(values)), 90 * 16                # from 12 o'clock, clockwise
+    for v, c in zip(values, colors):
+        span = -int(round(v / total * 360 * 16)) if total > 0 else 0
+        p.setBrush(QtGui.QColor(c))
+        p.drawPie(QtCore.QRectF(2, 2, size - 4, size - 4), start, span)
+        start += span
+    p.end()
+    return pm
+
+
 class TDiFCWindow:
     CH_COLORS = ["#3fb950", "#e06c00", "#58a6ff", "#d29922"]
 
@@ -1336,7 +1354,7 @@ class TDiFCWindow:
         " QLabel { color:#24292f; font-size:12px; background:transparent; }"
         " QLabel#cardtitle { font-size:13px; font-weight:600; }"
         " QLabel#muted { color:#6e7781; font-size:11px; }"
-        " QLabel#section { color:#57606a; font-size:11px; font-weight:600; }"
+        " QLabel#section { color:#24292f; font-size:13px; font-weight:700; }"
         " QComboBox, QSpinBox { font-size:12px; color:#24292f; }"
         " QTabWidget::pane { border:1px solid #dcdfe4; border-radius:8px; background:#ffffff; top:-1px; }"
         " QTabBar::tab { background:#e9ebee; color:#57606a; border:1px solid #dcdfe4; border-bottom:none;"
@@ -1490,7 +1508,7 @@ class TDiFCWindow:
         h = QtWidgets.QHBoxLayout(w)
         h.setContentsMargins(0, 6, 0, 0)
         h.setSpacing(6)
-        t = QtWidgets.QLabel(title.upper())
+        t = QtWidgets.QLabel(title)
         t.setObjectName("section")
         h.addWidget(t)
         if hint:
@@ -2431,7 +2449,19 @@ class TDiFCWindow:
         self._lat_sc_delay = pg.ScatterPlotItem(size=4, pen=pen, brush=brush)
         self._lat_p_delay.addItem(self._lat_sc_delay)
         self._lat_p_delay.addItem(pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen("#888888", width=1)))
+        self._lat_fit = pg.PlotDataItem(pen=pg.mkPen("#24292f", width=1.5, style=QtCore.Qt.PenStyle.DashLine))
+        self._lat_p_delay.addItem(self._lat_fit)                  # drift + lasting jumps (e2e_latency.fit_b)
         lay.addWidget(w)
+        lay.addWidget(self._section("Delay after drift and jump correction", "per chunk file"))
+        self._lat_corr_note = QtWidgets.QLabel("")
+        self._lat_corr_note.setObjectName("muted")
+        self._lat_corr_note.setWordWrap(True)
+        lay.addWidget(self._lat_corr_note)
+        self._lat_w_corr, self._lat_p_corr = self._lat_plot("recording time (h)", "corrected delay (ms)")
+        self._lat_sc_corr = pg.ScatterPlotItem(size=4, pen=pen, brush=brush)
+        self._lat_p_corr.addItem(self._lat_sc_corr)
+        self._lat_p_corr.addItem(pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen("#888888", width=1)))
+        lay.addWidget(self._lat_w_corr)
         lay.addWidget(self._section("Distribution of the delay", "chunk files per bin, log scale"))
         w, self._lat_p_hist, self._lat_bars = self._lat_hist_plot("delay (ms)", "#5a8fd8")
         lay.addWidget(w)
@@ -2446,7 +2476,9 @@ class TDiFCWindow:
         lay.addWidget(w)
         note = QtWidgets.QLabel(
             "Delay = NAS created − (Created on of the first chunk + data time since it) − one constant offset, "
-            "with the fastest file at 0; no clock-drift correction. Created on: the save time in the .mat header "
+            "with the fastest file at 0. Dashed line: the drift between the NAS clock and the DAQ's sample clock and "
+            "any lasting clock jump (> 0.1 s, holding for 20 min), fitted to the fastest file of each 10 min (no fit "
+            "under 30 min); the panel below shows the delay without them. Created on: the save time in the .mat header "
             "(DAQ laptop clock, whole seconds). NAS created: the file's creation time on the NAS (NAS clock).")
         note.setObjectName("muted")
         note.setWordWrap(True)
@@ -2475,14 +2507,26 @@ class TDiFCWindow:
             d = a["delay_ms"]
             self._lat_sc_delay.setData(a["hours"], d)
             self._lat_hist(self._lat_bars, self._lat_p_hist, d)
+            fit, _, _, fnote = e2e_latency.fit_b(np.asarray(a["data_end"], float), np.asarray(d, float) / 1e3)
+            corr = np.asarray(d, float) - fit * 1e3
+            a["delay_corrected_ms"] = corr
+            self._lat_fit.setData(a["hours"], fit * 1e3)
+            self._lat_sc_corr.setData(a["hours"], corr)
+            self._lat_corr_note.setText(f"Fitted: {fnote}. Corrected delay: median {np.median(corr):.0f} ms · 95 % "
+                                        f"below {np.percentile(corr, 95):.0f} ms · max {corr.max():.0f} ms (a slowdown "
+                                        f"that comes back stays in it).")
+            self._lat_w_corr.setVisible(True)
         else:
             self._lat_sc_delay.setData([], [])
             self._lat_bars.setOpts(x=[], height=[])
+            self._lat_fit.setData([], [])
+            self._lat_corr_note.setText("")
+            self._lat_w_corr.setVisible(False)
             self._lat_status.setText(self._lat_status.text() + " · no 'Created on' header in these files: no delay")
         self._lat_sc_step.setData(a["step_hours"], a["nas_step"])
         self._lat_ref.setValue(a["usual_len"])
         self._lat_ref.label.setFormat(f"one chunk ({a['usual_len']:.1f} s)")
-        for p in (self._lat_p_delay, self._lat_p_hist, self._lat_p_step):
+        for p in (self._lat_p_delay, self._lat_p_hist, self._lat_p_step, self._lat_p_corr):
             p.enableAutoRange(x=True, y=p is not self._lat_p_hist)
         for b in (self._lat_csv_btn, self._lat_png_btn):
             b.setEnabled(True)
@@ -2686,14 +2730,11 @@ class TDiFCWindow:
     # App -> screen page: green (DAQ laptop -> NAS blue, NAS -> app orange)
     LAT_SCREEN_RGB = (0, 138, 23)
     LAT_SCREEN_SECTIONS = (
-        ("wait", "Waiting for signal", "per candidate: its peak → the end of the chunk that lets it be "
-                                       "analysed (recording time)", "wait (s)"),
-        ("processing", "Processing", "data in memory → background, threshold, candidates and windows",
-         "time (ms)"),
-        ("scoring", "Scoring", "the model on the candidates, the trace points, candidates.csv", "time (ms)"),
-        ("holding", "Holding", "→ handed to the window (first minute; continuous laser: the 60-s buffer)",
-         "time (s)"),
-        ("display", "Display", "handed to the window → redrawn on the screen", "time (ms)"),
+        ("wait", "Waiting for signal", "per candidate: peak → end of its report chunk", "wait (s)"),
+        ("processing", "Processing", "in memory → candidates and windows", "time (ms)"),
+        ("scoring", "Scoring", "model, trace points, CSV rows", "time (ms)"),
+        ("holding", "Holding", "→ handed to the window", "time (s)"),
+        ("display", "Display", "handed to the window → redrawn", "time (ms)"),
     )
 
     def _build_screen_latency_page(self):
@@ -2858,10 +2899,40 @@ class TDiFCWindow:
         self._le_body = body
         r, g, b = self.LAT_E2E_RGB
         col = "#%02x%02x%02x" % (r, g, b)
-        lay.addWidget(self._section("End to end, per candidate", "its peak → shown on the screen"))
+        lay.addWidget(self._section("End to end, per candidate", "peak → on the screen"))
         self._le_sum = QtWidgets.QLabel("")
         self._le_sum.setWordWrap(True)
         lay.addWidget(self._le_sum)
+        # mean of each part with its 95 % confidence interval (horizontal bars, log scale)
+        self._le_head_bar = self._section("Mean of each part", "95 % confidence interval · log scale")
+        lay.addWidget(self._le_head_bar)
+        self._le_wbar, self._le_pbar = self._lat_plot("mean latency", "", 300)
+        self._le_bar = pg.BarGraphItem(x0=[], y=[], height=0.6, width=[])
+        self._le_err = pg.ErrorBarItem(x=np.empty(0), y=np.empty(0), pen=pg.mkPen("#24292f", width=1.2), beam=0.25)
+        self._le_pbar.addItem(self._le_bar)
+        self._le_pbar.addItem(self._le_err)
+        self._le_pbar.getAxis("bottom").setTicks([[(k, lab) for k, lab in zip(range(-4, 3), (
+            "0.1 ms", "1 ms", "10 ms", "100 ms", "1 s", "10 s", "100 s"))], []])
+        self._le_bar_txt = []
+        lay.addWidget(self._le_wbar)
+        # share of each part in the mean total: with and without the wait for signal
+        self._le_head_pie = self._section("Share of the mean total", "with and without the wait for signal")
+        lay.addWidget(self._le_head_pie)
+        self._le_pie_box = QtWidgets.QWidget()
+        prow = QtWidgets.QHBoxLayout(self._le_pie_box)
+        prow.setContentsMargins(0, 0, 0, 0)
+        self._le_pies = []
+        for _ in range(2):
+            col_l = QtWidgets.QVBoxLayout()
+            ttl, pic, leg = QtWidgets.QLabel(""), QtWidgets.QLabel(""), QtWidgets.QLabel("")
+            leg.setWordWrap(True)
+            leg.setObjectName("muted")
+            for x in (ttl, pic, leg):
+                col_l.addWidget(x)
+            col_l.addStretch()
+            prow.addLayout(col_l, 1)
+            self._le_pies.append((ttl, pic, leg))
+        lay.addWidget(self._le_pie_box)
         self._le_w1, self._le_p = self._lat_plot("recording time of the peak (h)", "end to end (s)", 200)
         self._le_sc_all = pg.ScatterPlotItem(size=4, pen=pg.mkPen(None), brush=pg.mkBrush(170, 176, 186, 140))
         self._le_sc_det = pg.ScatterPlotItem(size=5, pen=pg.mkPen(None), brush=pg.mkBrush(r, g, b, 200))
@@ -2871,29 +2942,20 @@ class TDiFCWindow:
         lay.addWidget(self._le_w1)
         self._le_w2, self._le_ph, self._le_bars = self._lat_hist_plot("end to end (s)", col, 170, "detected cells")
         lay.addWidget(self._le_w2)
-        lay.addWidget(self._section("DAQ → NAS (B): drift and jump correction",
-                                    "per chunk: NAS modified time − end of its data, relative"))
-        self._le_bnote = QtWidgets.QLabel("")
-        self._le_bnote.setObjectName("muted")
-        self._le_bnote.setWordWrap(True)
-        lay.addWidget(self._le_bnote)
-        self._le_w3, self._le_pb = self._lat_plot("recording time (h)", "NAS − recording (ms)", 200)
-        self._le_sc_b = pg.ScatterPlotItem(size=3, pen=pg.mkPen(None), brush=pg.mkBrush(r, g, b, 120))
-        self._le_fit = pg.PlotDataItem(pen=pg.mkPen("#24292f", width=1.5, style=QtCore.Qt.PenStyle.DashLine))
-        self._le_pb.addItem(self._le_sc_b)
-        self._le_pb.addItem(self._le_fit)
-        lay.addWidget(self._le_w3)
         note = QtWidgets.QLabel(
-            "End to end = A + B + C, per candidate. A, waiting for signal: its peak → the end of the chunk that "
-            "reports it (recording time). B, DAQ → NAS of that chunk: its NAS modified time − the end of its data, "
-            "minus the fitted line below: a straight line through the fastest chunk of each 10 min (drift between "
-            "the NAS clock and the DAQ's sample clock) with a level shift at each lasting jump (> 0.1 s, holding "
-            "for 20 min; a slowdown that comes back stays in B); under 30 min of chunks no fit, B relative to the "
-            "fastest chunk. C, NAS → screen of that chunk: shown − its NAS modified time on this computer's clock "
-            "(NAS clock read from its file server); C1 = NAS → data in memory, C2 = in the app. Not included, as it "
-            "cannot be measured without the DAQ laptop's clock: the save + sync time of the fastest chunk (a "
-            "constant ≥ 0), so the end-to-end times are lower bounds. Only report chunks that arrived while the "
-            "app was waiting for them; detected = probability ≥ the cut-off.")
+            "Per candidate. A, waiting for signal: its peak → the end of the chunk that reports it (recording time). "
+            "B, DAQ → NAS of that chunk = B1 + B2. B1: its NAS created time (the time the DAQ laptop → NAS page uses) "
+            "− the end of its data, minus the drift and lasting jumps fitted on the DAQ laptop → NAS page (no fit under 30 min of chunks: "
+            "B1 relative to the fastest chunk). B2: the copy on the NAS, created → complete (NAS clock). C, NAS → "
+            "screen of that chunk: shown − its NAS complete time on this computer's clock (NAS clock read from its "
+            "file server); C1 = NAS → data in memory, C2 = in the app. Live: the chunk arrived while the app was "
+            "waiting for it, total A + B + C. Saved data (e.g. the app started after the recording): total "
+            "A + B + processing + scoring, as the rest was not that of a live scan. Not included, as it cannot be "
+            "measured without the DAQ laptop's clock: the save + sync time of the fastest chunk (a constant ≥ 0), "
+            "so the totals are lower bounds. Detected = probability ≥ the cut-off. Bars and pies: the mean of each "
+            "part (means, unlike medians, add up to the mean total) for the detected cells (all candidates if "
+            "none) of the live group, or of the saved data if nothing is live yet; 95 % confidence interval of "
+            "the mean = 1.96 × standard deviation / √n.")
         note.setObjectName("muted")
         note.setWordWrap(True)
         lay.addWidget(note)
@@ -2918,41 +2980,114 @@ class TDiFCWindow:
                                 f"made at {time.strftime('%H:%M:%S')}")
         f = lambda v: f"{v:.1f} s" if abs(v) >= 1 else f"{v * 1e3:.0f} ms"   # noqa: E731
         lines = []
-        for key, label in (("detected", "Detected cells"), ("all", "All candidates")):
-            st, pr = a[key]["stats"], a[key]["parts"]
-            if st["n"]:
-                lines.append(f"<b>{label}</b> ({st['n']:,}): median {f(st['median'])} · 95 % below {f(st['p95'])} · "
-                             f"max {f(st['max'])}")
-                if pr:
-                    lines.append(f"&nbsp;&nbsp;median parts: A waiting for signal {f(pr['A_s'])} · B DAQ → NAS "
-                                 f"{f(pr['B_s'])} · C1 NAS → memory {f(pr['C1_s'])} · C2 in the app {f(pr['C2_s'])}")
-            else:
-                lines.append(f"<b>{label}</b>: none yet")
-        if not a["clock_known"]:
-            lines.append("The NAS clock is not known (see the NAS → app page): C and the end-to-end times cannot be "
-                         "computed; B is shown below.")
-        elif not a["rows"]:
-            lines.append("No candidate reported with a chunk that arrived while the app was waiting for it "
-                         "(saved data, or a finished recording).")
+        groups = (("live", "Live", "A + B + C: the chunk arrived while the app was waiting for it"),
+                  ("saved", "Saved data", "A + B + processing + scoring: the chunk was saved before the app read "
+                                          "it, so NAS → memory and display were not those of a live scan"))
+        for grp, title, what in groups:
+            if not a[f"{grp}_all"]["stats"]["n"]:
+                if grp == "live":
+                    lines.append("<b>Live</b>: none yet (no candidate reported with a chunk that arrived while the "
+                                 "app was waiting for it: saved data, or a finished recording)")
+                continue
+            lines.append(f"<b>{title}</b> <span style='color:#6e7781'>({what})</span>")
+            for key, label in (("detected", "detected cells"), ("all", "all candidates")):
+                st, pr = a[f"{grp}_{key}"]["stats"], a[f"{grp}_{key}"]["parts"]
+                if not st["n"]:
+                    lines.append(f"&nbsp;&nbsp;{label}: none")
+                    continue
+                g = lambda k: f(pr[k]) if k in pr else "–"     # noqa: E731
+                lines.append(f"&nbsp;&nbsp;<b>{label}</b> ({st['n']:,}): median {f(st['median'])} · 95 % below "
+                             f"{f(st['p95'])} · max {f(st['max'])}")
+                lines.append(f"&nbsp;&nbsp;&nbsp;&nbsp;A waiting for signal {g('A_s')} · B DAQ → NAS {g('B_s')} "
+                             f"(B1 sync starts {g('B1_s')} · B2 copy {g('B2_s')})")
+                if grp == "live":
+                    lines.append(f"&nbsp;&nbsp;&nbsp;&nbsp;C1 NAS → memory {g('C1_s')} (visibility {g('visibility_s')} · "
+                                 f"polling {g('polling_s')} · read {g('read_s')})")
+                    lines.append(f"&nbsp;&nbsp;&nbsp;&nbsp;C2 in the app {g('C2_s')} (processing {g('processing_s')} · "
+                                 f"scoring {g('scoring_s')} · holding {g('holding_s')} · display {g('display_s')})")
+                else:
+                    lines.append(f"&nbsp;&nbsp;&nbsp;&nbsp;processing {g('processing_s')} · scoring {g('scoring_s')}")
+        if a["live_all"]["stats"]["n"] and not a["clock_known"]:
+            lines.append("The NAS clock is not known (see the NAS → app page): C cannot be computed.")
+        if a["rows"]:
+            lines.append("<span style='color:#6e7781'>Medians of each part separately: they do not add up exactly "
+                         "to the median total.</span>")
         self._le_sum.setText("<br>".join(lines))
-        al, de = a["all"], a["detected"]
+        grp = "live" if a["live_all"]["stats"]["n"] else "saved"          # plots: live if any, else saved data
+        al, de = a[f"{grp}_all"], a[f"{grp}_detected"]
+        self._le_p.setLabel("left", "end to end (s)" if grp == "live" else "total, saved data (s)")
         self._le_sc_all.setData(al["hours"], al["s"])
         self._le_sc_det.setData(de["hours"], de["s"])
         self._lat_hist(self._le_bars, self._le_ph, de["s"])
         for w in (self._le_w1, self._le_w2):
             w.setVisible(bool(al["stats"]["n"]))
-        bc = a["b_chunks"]
-        self._le_sc_b.setData(bc["hours"], bc["y"] * 1e3)
-        self._le_fit.setData(bc["hours"], bc["fit"] * 1e3)
-        bs = np.asarray(bc["B"])
-        self._le_bnote.setText(f"{a['n_chunks']:,} chunks · fitted: {a['note']} · B after the correction: median "
-                               f"{np.median(bs) * 1e3:.0f} ms · 95 % below {np.percentile(bs, 95) * 1e3:.0f} ms · "
-                               f"max {bs.max() * 1e3:.0f} ms")
-        for p in (self._le_p, self._le_ph, self._le_pb):
+        self._e2e_bars_pies(de if de["stats"]["n"] else al, f)
+        for p in (self._le_p, self._le_ph):
             p.enableAutoRange(x=True, y=p is not self._le_ph)
         for b in (self._le_csv_btn, self._le_png_btn):
             b.setEnabled(True)
         self._le_stack.setCurrentIndex(1)
+
+    # parts of the total, in the order of the chain; colours: the shades of their own page
+    # (App -> screen green, DAQ laptop -> NAS blue, NAS -> app orange)
+    E2E_PARTS = (("A_s", "Waiting for signal", (0, 138, 23), 0.0),
+                 ("B1_s", "DAQ → NAS: sync starts", (90, 143, 216), 0.0),
+                 ("B2_s", "DAQ → NAS: copy", (90, 143, 216), 0.45),
+                 ("visibility_s", "Visibility", (230, 126, 34), 0.0),
+                 ("polling_s", "Polling", (230, 126, 34), 0.3),
+                 ("read_s", "Read", (230, 126, 34), 0.55),
+                 ("processing_s", "Processing", (0, 138, 23), 0.3),
+                 ("scoring_s", "Scoring", (0, 138, 23), 0.48),
+                 ("holding_s", "Holding", (0, 138, 23), 0.64),
+                 ("display_s", "Display", (0, 138, 23), 0.78))
+
+    @staticmethod
+    def _shade(rgb, f):
+        """rgb mixed with white: f = 0 the colour itself, 1 white."""
+        return "#%02x%02x%02x" % tuple(int(c + (255 - c) * f) for c in rgb)
+
+    def _e2e_bars_pies(self, sel, f):
+        """Bar chart (mean of each part, 95 % CI, log scale) and the two pies of the End-to-end page,
+        for one group of candidates (sel: analyse()[group_key])."""
+        m = sel["means"]
+        parts = [(k, name, self._shade(rgb, sh)) for k, name, rgb, sh in self.E2E_PARTS if k in m]
+        show = bool(parts) and sel["stats"]["n"] > 0
+        for w in (self._le_head_bar, self._le_wbar, self._le_head_pie, self._le_pie_box):
+            w.setVisible(show)
+        for t in self._le_bar_txt:
+            self._le_pbar.removeItem(t)
+        self._le_bar_txt = []
+        if not show:
+            return
+        floor = 1e-4                                            # 0.1 ms: the left end of the log axis
+        lg = lambda v: float(np.log10(max(v, floor)))            # noqa: E731
+        n = len(parts)
+        ys = np.arange(n)[::-1].astype(float)                    # the first part on top
+        mean = np.array([m[k][0] for k, _, _ in parts])
+        ci = np.array([m[k][1] for k, _, _ in parts])
+        x = np.array([lg(v) for v in mean])
+        self._le_bar.setOpts(x0=[np.log10(floor)] * n, y=ys, height=0.6, width=x - np.log10(floor),
+                             brushes=[pg.mkBrush(c) for _, _, c in parts], pens=[pg.mkPen(None)] * n)
+        self._le_err.setData(x=x, y=ys, left=x - np.array([lg(v - c) for v, c in zip(mean, ci)]),
+                             right=np.array([lg(v + c) for v, c in zip(mean, ci)]) - x)
+        for (k, name, c), yv, v, e in zip(parts, ys, mean, ci):
+            t = pg.TextItem(f"{f(v)} ± {f(e)}", color="#24292f", anchor=(0, 0.5))
+            t.setPos(lg(v + e) + 0.08, yv)
+            self._le_pbar.addItem(t)
+            self._le_bar_txt.append(t)
+        self._le_pbar.getAxis("left").setTicks([[(yv, name) for (k, name, c), yv in zip(parts, ys)], []])
+        self._le_pbar.setXRange(np.log10(floor), max(lg(v + e) for v, e in zip(mean, ci)) + 1.2, padding=0)
+        self._le_pbar.setYRange(-0.6, n - 0.4, padding=0)
+        self._le_wbar.setFixedHeight(60 + 26 * n)
+        for (ttl, pic, leg), keys, title in zip(self._le_pies, ([p for p in parts], [p for p in parts if p[0] != "A_s"]),
+                                                 ("All parts", "Without waiting for signal")):
+            vals = [max(m[k][0], 0.0) for k, _, _ in keys]
+            tot = sum(vals)
+            ttl.setText(f"<b>{title}</b> · mean total {f(tot)}")
+            pic.setPixmap(pie_pixmap(vals, [c for _, _, c in keys]))
+            leg.setText("<br>".join(f"<span style='color:{c}; font-size:14px'>■</span> {name}: "
+                                    f"{(v / tot * 100 if tot else 0):.1f} % ({f(v)})"
+                                    for (k, name, c), v in zip(keys, vals)))
 
     def _save_e2e_latency_csv(self):
         a = self._le_result

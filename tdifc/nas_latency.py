@@ -87,9 +87,11 @@ def write_csv(path, a):
     import csv
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["chunk", "data_end_s", "data_length_s", "created_on_epoch_s", "nas_created_epoch_s", "delay_ms"])
+        w.writerow(["chunk", "data_end_s", "data_length_s", "created_on_epoch_s", "nas_created_epoch_s", "delay_ms",
+                    "delay_corrected_ms"])
         for i in range(a["n_files"]):
             d = a["delay_ms"][i] if a["delay_ms"] is not None else np.nan
             w.writerow([int(a["idx"][i]), f"{a['data_end'][i]:.4f}", f"{a['length'][i]:.4f}",
                         "" if not np.isfinite(a["created_on"][i]) else f"{a['created_on'][i]:.0f}",
-                        f"{a['nas'][i]:.6f}", "" if not np.isfinite(d) else f"{d:.3f}"])
+                        f"{a['nas'][i]:.6f}", "" if not np.isfinite(d) else f"{d:.3f}",
+                        f"{a['delay_corrected_ms'][i]:.3f}" if a.get("delay_corrected_ms") is not None else ""])
