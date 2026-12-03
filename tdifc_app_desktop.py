@@ -2,7 +2,7 @@
 tdifc_app_desktop.py
 --------------------
 Desktop version of tdifc_app.py (same analysis and window), made to be packaged as a macOS app
-(build_mac.sh -> "dist/t-DiFC Live v10.app"). Differences to tdifc_app.py:
+(build_mac.sh -> "dist/t-DiFC Live v11.app"). Differences to tdifc_app.py:
   - started without --save_dir / --exp_name (double-click on the app), a start-up window asks for
     the experiment folder, the analysis mode, the results folder and the advanced options
     (remembered for the next start);
@@ -147,9 +147,14 @@ SAFE_CUT_OFF_SECS    = 2        # ... of at least 2 s (no laser pulse is cut in 
 
 CLEARANCE_BIN_MIN    = 5        # default bin size of the clearance plot (min); editable in its window
 CLEARANCE_SKIP_MIN   = 0        # default: first X min left out of the exponential fit (still plotted)
+CLEARANCE_PLOT_H     = 300      # height (px) of the clearance plot in its tab (saved PNG: 400)
+FIG_FONT             = "Helvetica Neue, Arial"   # analysis figures (Clearance, Latency, saved barcode)
+FIG_TICK_PX          = 13       # tick numbers
+FIG_LABEL_PX         = 15       # axis labels
+FIG_LEGEND_PX        = 12
 
 MODEL_PATH           = paths.MODEL_PATH
-APP_NAME             = "t-DiFC Live v10"
+APP_NAME             = "t-DiFC Live v11"
 RESULTS_HOME         = os.path.join(os.path.expanduser("~"), "Documents", "t-DiFC results")   # desktop default
 PROB_THRESHOLD       = var.cut_off   # replaced by the cut-off stored in the model file
 DEFAULT_REL_THRESH   = var.rel_thresh[0]   # peak threshold (x background std) the model was trained with
@@ -879,7 +884,7 @@ class Worker(threading.Thread):
             H = H if H is not None else nominal
         mode = "pulsed" if pulsed else "continuous"
         self._last_block = (mode, otsu)
-        cands = []
+        cands, on = [], []
         t0, t1 = self._t_first + start / fs, self._t_first + (start + H) / fs
         if H >= scp.WIN_LEN:
             self._wait_if_paused()
@@ -899,6 +904,7 @@ class Worker(threading.Thread):
             self._block_progress(t0, t1, f"done ({len(pk)} candidates)", 1.0)
             cands = self._record(start + pk, probs, raw, edge, mode, "offline", als=als)
             self._on_off += int(round(info["on_hours"] * 3600 * fs))
+            on = self._on_times((start + a, start + b) for a, b in info["on_regions"])
             log_worker.info("offline block %d: %.2f h %s, %d candidates, %d detected", self._block_no + 1,
                             H / fs / 3600, mode, len(pk), int((probs >= self.cut_off).sum()) if len(pk) else 0)
         self._block_no += 1                                   # blocks finished (labels show the next one)
@@ -917,7 +923,8 @@ class Worker(threading.Thread):
         summary = self._write_summary(self.chunks[-1][2], mode, otsu,
                                       n_total=start + upto, on_samples=self._on_off)
         PLOT_QUEUE.put({"kind": "chunk", "chunk": self.chunks[-1][2], "t_plot": t_plot, "d_plot": d_plot,
-                        "cands": cands, "final_t": self._time_of(start + H)[0], "summary": summary})
+                        "cands": cands, "final_t": self._time_of(start + H)[0], "summary": summary,
+                        "on": on})
 
     def _display_range(self, a, b, d1, d2, d_start, mode, otsu):
         """Trace points for absolute samples [a, b) (only inside the trace history), chunk by chunk
@@ -1017,6 +1024,12 @@ class Worker(threading.Thread):
         k = bisect.bisect_right(self._chunk_starts, sample) - 1
         s0, _, _, t0, fname = self.chunks[max(k, 0)]
         return t0 + (sample - s0) / SAMPLING_RATE, self.chunks[max(k, 0)][2], fname
+
+    def _on_times(self, regions):
+        """Laser-ON regions analysed, (start, end) stream samples -> (start, end) recording times (s),
+        for the laser-ON minutes of every bin of the Clearance tab."""
+        return [(self._time_of(int(a))[0], self._time_of(int(b) - 1)[0] + 1 / SAMPLING_RATE)
+                for a, b in regions if b > a]
 
     def _load(self, idx):
         """src.load(idx); a file that is not complete yet (ChunkNotReady: empty, still being written,
@@ -1137,6 +1150,7 @@ class Worker(threading.Thread):
             "cands"     : cands,
             "final_t"   : self._time_of(res["stop"])[0] if res["stop"] > 0 else time0,
             "summary"   : summary,
+            "on"        : self._on_times(res["on_regions"]),
         })
         # While the analysis waits for more signal (the first 60 s; continuous laser: until the
         # 60-s buffer is full), the chunk is held; all held chunks are shown with the chunk that
@@ -1334,6 +1348,50 @@ def pie_pixmap(values, colors, size=150):
     return pm
 
 
+def paper_axes(p, xlabel=None, ylabel=None):
+    """Axes of an analysis figure in the style of a scientific paper: black open (left + bottom)
+    axes with outward ticks, larger tick numbers and axis labels, no grid, no SI prefixes."""
+    font = QtGui.QFont()
+    font.setFamilies([f.strip() for f in FIG_FONT.split(",")])
+    font.setPixelSize(FIG_TICK_PX)
+    for name in ("left", "bottom"):
+        ax = p.getAxis(name)
+        ax.setPen(pg.mkPen("#000000", width=1.2))
+        ax.setTextPen(pg.mkPen("#000000"))
+        ax.setTickFont(font)
+        ax.setStyle(tickLength=5, tickTextOffset=4, maxTickLevel=1, maxTextLevel=1)   # outward, no small ticks
+        ax.enableAutoSIPrefix(False)
+    p.showGrid(x=False, y=False)
+    p.setContentsMargins(2, 10, 14, 2)                       # room for the top / right tick numbers
+    style = {"font-size": f"{FIG_LABEL_PX}px", "color": "#000000", "font-family": FIG_FONT}
+    cap = lambda t: t[:1].upper() + t[1:]                    # noqa: E731  "Delay (ms)"
+    if xlabel is not None:
+        p.setLabel("bottom", cap(xlabel), **style)
+    if ylabel is not None:
+        p.setLabel("left", cap(ylabel), **style)
+
+
+def paper_legend(p, offset=(-10, 10)):
+    """A legend in the figure font, in a thin grey box on white (so its symbols are not taken for data)."""
+    leg = p.addLegend(offset=offset, labelTextColor="#000000", labelTextSize=f"{FIG_LEGEND_PX}px",
+                      pen=pg.mkPen("#a0a0a0", width=1), brush=pg.mkBrush("#ffffff"), verSpacing=-4)
+    leg.layout.setContentsMargins(6, 4, 10, 4)
+    return leg
+
+
+def on_seconds_in_bins(t0, t1, edges):
+    """Laser-ON seconds in every bin [edges[i], edges[i+1]) (s) from the ON regions [t0, t1) (s,
+    in time order, not overlapping)."""
+    t0, t1 = np.asarray(t0, float), np.asarray(t1, float)
+    edges = np.asarray(edges, float)
+    cum = np.concatenate([[0.0], np.cumsum(t1 - t0)])
+    k = np.searchsorted(t0, edges, side="right")            # regions starting before each edge
+    upto = cum[k]                                           # ON seconds before each edge ...
+    m = k > 0
+    upto[m] -= np.clip(t1[k[m] - 1] - edges[m], 0, None)   # ... less the part of a region past it
+    return np.diff(upto)
+
+
 class TDiFCWindow:
     CH_COLORS = ["#3fb950", "#e06c00", "#58a6ff", "#d29922"]
 
@@ -1384,6 +1442,8 @@ class TDiFCWindow:
         self._clr = None               # clearance tab widgets
         self._clr_key = None
         self._clr_on = False           # the plot is made after its button
+        self._clr_fit = False          # the exponential fit is shown (its button)
+        self._on_t0, self._on_t1 = [], []   # laser-ON regions analysed (recording time, s), in order
         self._clr_warn_text = ""
         # operator review of the model's calls: results/<exp_name>/review.csv (append-only, never
         # wiped; verdicts are matched back to candidates by sample number after a restart)
@@ -2329,6 +2389,7 @@ class TDiFCWindow:
             tmp.setBackground("w")
             tmp.resize(1600, 120)
             p = tmp.addPlot(row=0, col=0, axisItems={"bottom": TimeAxis(orientation="bottom", whole_hours=True)})
+            paper_axes(p)
             p.getAxis("left").hide()
             p.getAxis("bottom").setStyle(hideOverlappingLabels=20)
             p.setYRange(0, 1, padding=0)
@@ -2340,7 +2401,8 @@ class TDiFCWindow:
             if self._t_max > 0:
                 p.setXRange(0, self._barcode_span_for(self._t_max), padding=0)
             p.setLabel("bottom", "Time (h)" if self._t_max > 3600 else "Time (min)" if self._t_max > 300
-                       else "Time (s)")
+                       else "Time (s)", **{"font-size": f"{FIG_LABEL_PX}px", "color": "#000000",
+                                           "font-family": FIG_FONT})
             tmp.show()
             tmp.raise_()
             QtWidgets.QApplication.processEvents()
@@ -2375,11 +2437,7 @@ class TDiFCWindow:
         """A fixed plot: no zoom or pan with the mouse; the wheel scrolls the page."""
         pw = FixedPlotWidget(background="w")
         p = pw.getPlotItem()
-        p.setLabel("bottom", xlabel)
-        p.setLabel("left", ylabel)
-        for ax in ("left", "bottom"):
-            p.getAxis(ax).enableAutoSIPrefix(False)
-        p.showGrid(x=False, y=True, alpha=0.15)
+        paper_axes(p, xlabel, ylabel)
         p.setMouseEnabled(x=False, y=False)
         p.setMenuEnabled(False)
         p.hideButtons()
@@ -2948,7 +3006,7 @@ class TDiFCWindow:
         self._le_pbar.addItem(self._le_err)
         self._le_pbar.getAxis("bottom").setTicks([[(k, lab) for k, lab in zip(range(-4, 3), (
             "0.1 ms", "1 ms", "10 ms", "100 ms", "1 s", "10 s", "100 s"))], []])
-        self._le_pbar.getAxis("left").setWidth(130)              # room for the part names (else they are dropped)
+        self._le_pbar.getAxis("left").setWidth(150)              # room for the part names (else they are dropped)
         self._le_bar_txt = []
         lay.addWidget(self._le_wbar)
         # share of each part in the mean total: with and without the wait for signal
@@ -3052,7 +3110,7 @@ class TDiFCWindow:
         self._le_sum.setText("<br>".join(lines))
         grp = "live" if a["live_all"]["stats"]["n"] else "saved"          # plots: live if any, else saved data
         al, de = a[f"{grp}_all"], a[f"{grp}_detected"]
-        self._le_p.setLabel("left", "end to end (s)")
+        self._le_p.setLabel("left", "End to end (s)")
         self._le_sc_all.setData(al["hours"], al["s"])
         self._le_sc_det.setData(de["hours"], de["s"])
         self._lat_hist(self._le_bars, self._le_ph, de["s"])
@@ -3107,14 +3165,15 @@ class TDiFCWindow:
         self._le_err.setData(x=x, y=ys, left=x - np.array([lg(v - c) for v, c in zip(mean, ci)]),
                              right=np.array([lg(v + c) for v, c in zip(mean, ci)]) - x)
         for (k, name, c), yv, v, e in zip(parts, ys, mean, ci):
-            t = pg.TextItem(f"{f(v)} ± {f(e)}", color="#24292f", anchor=(0, 0.5))
+            t = pg.TextItem(f"{f(v)} ± {f(e)}", color="#000000", anchor=(0, 0.5))
+            t.setFont(QtGui.QFont(FIG_FONT.split(",")[0], 12))
             t.setPos(lg(v + e) + 0.08, yv)
             self._le_pbar.addItem(t)
             self._le_bar_txt.append(t)
         self._le_pbar.getAxis("left").setTicks([[(yv, name) for (k, name, c), yv in zip(parts, ys)], []])
         self._le_pbar.setXRange(np.log10(floor), max(lg(v + e) for v, e in zip(mean, ci)) + 1.2, padding=0)
         self._le_pbar.setYRange(-0.6, n - 0.4, padding=0)
-        self._le_wbar.setFixedHeight(60 + 26 * n)
+        self._le_wbar.setFixedHeight(70 + 28 * n)
         for (ttl, pic, leg), keys, title in zip(self._le_pies, ([p for p in parts], [p for p in parts if p[0] != "A_s"]),
                                                  ("All parts", "Without waiting for signal")):
             vals = [max(m[k][0], 0.0) for k, _, _ in keys]
@@ -3154,6 +3213,7 @@ class TDiFCWindow:
         self._clr_skip.setValue(CLEARANCE_SKIP_MIN)
         self._clr_skip.setSuffix(" min")
         self._clr_skip.setToolTip("Bins in the first X min are plotted but left out of the exponential fit")
+        self._clr_skip.setEnabled(False)                       # only used by the fit
         for sb in (self._clr_bin, self._clr_skip):
             sb.setFixedWidth(90)
             sb.valueChanged.connect(lambda *_: self._update_clearance())
@@ -3164,20 +3224,27 @@ class TDiFCWindow:
         ctl.addWidget(self._clr_skip)
         ctl.addStretch()
         self._clr_gen_btn = self._button("▶  Generate plot", self._clearance_generate,
-                                         tip="Make the clearance plot and fit; it then follows the new data")
+                                         tip="Make the clearance plot; it then follows the new data")
         ctl.addWidget(self._clr_gen_btn)
+        self._clr_fit_btn = self._button("📈  Fit exponential", self._clearance_fit, checkable=True,
+                                         tip="Fit a single-phase exponential decay to the plotted bins "
+                                             "(τ, half-life, R²); it then follows the new data")
+        self._clr_fit_btn.setEnabled(False)
+        ctl.addWidget(self._clr_fit_btn)
         self._clr_save_btn = self._button("💾  Save PNG", self._save_clearance,
                                           tip="Save the plot and the fit results as PNG")
         self._clr_save_btn.setEnabled(False)
         ctl.addWidget(self._clr_save_btn)
         lay.addLayout(ctl)
-        note = QtWidgets.QLabel("Skipped bins are still plotted (hollow); the fit starts after them.")
+        note = QtWidgets.QLabel("Continuous laser: detected CTCs in each bin. Pulsed laser: detected CTCs in "
+                                "each bin ÷ the laser-ON minutes in that bin (CTCs per laser-ON min). "
+                                "With the fit, bins in the 'Skip first' minutes are plotted hollow and left out.")
         note.setObjectName("muted")
         note.setWordWrap(True)
         lay.addWidget(note)
         self._clr = self._make_clearance_fig()
         self._clr_stack = QtWidgets.QStackedWidget()
-        ph = QtWidgets.QLabel("Click  ▶ Generate plot  to make the clearance plot and fit.\n"
+        ph = QtWidgets.QLabel("Click  ▶ Generate plot  to make the clearance plot.\n"
                               "From then on it follows the new data.")
         ph.setObjectName("muted")
         ph.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
@@ -3192,11 +3259,19 @@ class TDiFCWindow:
         self._clr_on = True
         self._clr_gen_btn.setVisible(False)
         self._clr_save_btn.setEnabled(True)
+        self._clr_fit_btn.setEnabled(True)
         self._clr_stack.setCurrentIndex(1)
         self._clr_key = None
         self._update_clearance()
 
-    def _make_clearance_fig(self, title=None):
+    def _clearance_fit(self, on):
+        """Fit button: the exponential fit (and its explanation) is shown / hidden."""
+        self._clr_fit = bool(on)
+        self._clr_skip.setEnabled(self._clr_fit)
+        self._clr_key = None
+        self._update_clearance()
+
+    def _make_clearance_fig(self, title=None, height=CLEARANCE_PLOT_H):
         """Plot + fit results + warnings, for the Clearance tab and (a fresh copy) for the saved PNG."""
         fig = QtWidgets.QWidget()
         fig.setObjectName("sidepage")
@@ -3204,27 +3279,24 @@ class TDiFCWindow:
         fl.setContentsMargins(0, 0, 0, 0)
         fl.setSpacing(6)
         pw = pg.PlotWidget(background="w")
+        pw.setFixedHeight(height)
         p = pw.getPlotItem()
         if title:
-            p.setTitle(f"<span style='color:#444444'>{title}</span>")
-        p.setLabel("bottom", "Time (h)")
-        p.getAxis("left").enableAutoSIPrefix(False)
-        p.getAxis("bottom").enableAutoSIPrefix(False)
-        p.showGrid(x=False, y=False)
+            p.setTitle(f"<span style='color:#000000; font-size:{FIG_LABEL_PX}px; font-family:{FIG_FONT}'>"
+                       f"{html.escape(title)}</span>")
+        paper_axes(p, "Time (h)", "")
         p.setMouseEnabled(x=False, y=False)
         p.setMenuEnabled(False)
         p.hideButtons()
-        p.addLegend(offset=(-10, 10))
-        h = {"fig": fig, "plot": p,
-             "skip": pg.ScatterPlotItem(size=7, pen=pg.mkPen("#9aa4ae", width=1.2), brush=pg.mkBrush("#ffffff"),
-                                        name="not fitted (skipped)"),
-             "pts": pg.ScatterPlotItem(size=7, pen=pg.mkPen("#1f5fbf"), brush=pg.mkBrush("#5a8fd8"), name="fitted bins"),
-             "fit": pg.PlotCurveItem(pen=pg.mkPen((220, 60, 60), width=2), name="single-phase exponential fit"),
+        h = {"fig": fig, "plot": p, "legend": paper_legend(p),
+             "skip": pg.ScatterPlotItem(size=7, pen=pg.mkPen("#555555", width=1.2), brush=pg.mkBrush("#ffffff")),
+             "pts": pg.ScatterPlotItem(size=7, pen=pg.mkPen(None), brush=pg.mkBrush("#1f4e8c")),
+             "fit": pg.PlotCurveItem(pen=pg.mkPen("#c62828", width=2)),
              "vline": pg.InfiniteLine(angle=90, movable=False,
-                                      pen=pg.mkPen("#888888", width=1, style=QtCore.Qt.PenStyle.DashLine))}
+                                      pen=pg.mkPen("#777777", width=1, style=QtCore.Qt.PenStyle.DashLine))}
         for k in ("skip", "pts", "fit", "vline"):
             p.addItem(h[k])
-        fl.addWidget(pw, 1)
+        fl.addWidget(pw)
         h["info"] = QtWidgets.QLabel("")
         h["info"].setTextFormat(QtCore.Qt.TextFormat.RichText)
         h["info"].setWordWrap(True)
@@ -3239,6 +3311,7 @@ class TDiFCWindow:
                                 " border-radius:6px; padding:8px; }")
         h["warn"].setVisible(False)
         fl.addWidget(h["warn"])
+        fl.addStretch(1)                                       # the plot keeps its height
         return h
 
     @staticmethod
@@ -3262,11 +3335,16 @@ class TDiFCWindow:
         return y0, k, float(se[0]), float(se[1]), r2
 
     def _clearance_data(self):
-        """Bins, fit and texts of the clearance plot for the current bin size / skip (x in hours)."""
-        bin_min, skip_min = self._clr_bin.value(), self._clr_skip.value()
+        """Bins, fit (Fit button) and texts of the clearance plot for the current bin size / skip
+        (x in hours). Continuous laser: detected CTCs per bin; pulsed laser: detected CTCs in each bin
+        divided by the laser-ON minutes in it."""
+        bin_min, skip_min, fit_on = self._clr_bin.value(), self._clr_skip.value(), self._clr_fit
+        pulsed = (self._summary or {}).get("laser_mode") == "pulsed"
+        unit = "CTCs per laser-ON min" if pulsed else f"CTCs per {bin_min} min"
         done = self._final_t
         n_bins = int(done // (bin_min * 60))                   # complete bins only
-        d = {"bin": bin_min, "skip": skip_min, "skip_xy": ([], []), "fit_xy": ([], []), "curve": ([], []),
+        d = {"ylabel": unit,
+             "skip_xy": ([], []), "fit_xy": ([], []), "curve": ([], []), "legend": [],
              "vline": None, "xr": None, "yr": None, "info": "", "warns": []}
         warns = d["warns"]
         if n_bins < 1:
@@ -3276,27 +3354,55 @@ class TDiFCWindow:
         edges = np.arange(n_bins + 1, dtype=float) * bin_min           # min
         counts, _ = np.histogram(np.asarray(self._det_t, float) / 60.0, bins=edges)
         centers = edges[:-1] + bin_min / 2.0
-        in_fit = edges[:-1] >= skip_min                        # bins that start at or after X
-        d["skip_xy"] = (centers[~in_fit] / 60.0, counts[~in_fit])          # x axis in hours
-        d["fit_xy"] = (centers[in_fit] / 60.0, counts[in_fit])
+        if pulsed:                                             # rate per laser-ON minute of each bin
+            on_min = on_seconds_in_bins(self._on_t0, self._on_t1, edges * 60.0) / 60.0
+            ok = on_min > 0
+            y = np.full(n_bins, np.nan)
+            y[ok] = counts[ok] / on_min[ok]
+        else:
+            ok, y = np.ones(n_bins, bool), counts.astype(float)
+        in_fit = edges[:-1] >= skip_min if fit_on else np.ones(n_bins, bool)
+        d["skip_xy"] = (centers[~in_fit & ok] / 60.0, y[~in_fit & ok])          # x axis in hours
+        d["fit_xy"] = (centers[in_fit & ok] / 60.0, y[in_fit & ok])
         d["xr"] = (0, edges[-1] / 60.0)
-        d["yr"] = (0, max(1, int(counts.max())) * 1.08)
-        if skip_min > 0:
+        y_max = float(np.nanmax(y)) if ok.any() else 0.0
+        d["yr"] = (0, (y_max if y_max > 0 else 1.0) * 1.1)
+        if fit_on and skip_min > 0:
             d["vline"] = skip_min / 60.0
+        where = lambda idx: ", ".join(f"{edges[i]:g}-{edges[i + 1]:g}" for i in idx[:6]) + (
+            f" and {len(idx) - 6} more" if len(idx) > 6 else "")
 
-        zero = np.flatnonzero(counts == 0)
+        if pulsed and not ok.all():
+            no_on = np.flatnonzero(~ok)
+            warns.append(f"{len(no_on)} of {n_bins} bins have no laser-ON time ({where(no_on)} min): no rate, "
+                         f"so they are not plotted{' or fitted' if fit_on else ''}.")
+        if pulsed and ok.any():
+            low = np.flatnonzero(ok & (on_min < 0.25 * np.median(on_min[ok])))
+            if len(low):
+                warns.append(f"{len(low)} bin(s) have under a quarter of the usual laser-ON time "
+                             f"({where(low)} min): their rates rest on few laser-ON seconds and are noisy.")
+        zero = np.flatnonzero(ok & (counts == 0))
         if len(zero):
-            where = ", ".join(f"{edges[i]:g}-{edges[i + 1]:g}" for i in zero[:6]) + (
-                f" and {len(zero) - 6} more" if len(zero) > 6 else "")
-            n_zero_fit = int(in_fit[zero].sum())
-            warns.append(f"{len(zero)} of {n_bins} bins have 0 detected CTCs ({where} min); "
-                         f"{n_zero_fit} of them are in the fit. A gap in the recording, a paused DAQ or a "
-                         f"laser-off period gives empty bins; a larger bin size helps if the counts are low.")
+            in_fit_txt = f"; {int(in_fit[zero].sum())} of them are in the fit" if fit_on else ""
+            warns.append(f"{len(zero)} of {n_bins} bins have 0 detected CTCs ({where(zero)} min){in_fit_txt}. "
+                         f"A gap in the recording, a paused DAQ or a laser-off period gives empty bins; "
+                         f"a larger bin size helps if the counts are low.")
 
-        tf, yf = centers[in_fit], counts[in_fit].astype(float)
+        n_tot = int(counts.sum())
+        on_txt = f", laser-ON {np.sum(on_min):.1f} min" if pulsed else ""
+        foot = (f"{n_tot} detected CTCs in 0-{edges[-1]:g} min ({n_bins} bins of {bin_min} min{on_txt}) · "
+                f"analysed: {self._fmt_hms(done)}")
+        if not fit_on:
+            d["legend"] = [("pts", "CTC rate per bin" if pulsed else "detected CTCs per bin")]
+            d["info"] = f"<span style='color:#555555'>{foot}</span>"
+            return d
+        d["legend"] = [("pts", "fitted bins")] + ([("skip", "not fitted (skipped)")] if (~in_fit & ok).any() else [])
+
+        sel = in_fit & ok
+        tf, yf = centers[sel], y[sel]
         fit = None
         if len(tf) < 3:
-            warns.append(f"Cannot fit: only {len(tf)} complete bin(s) after the first {skip_min} min "
+            warns.append(f"Cannot fit: only {len(tf)} plotted bin(s) after the first {skip_min} min "
                          f"(at least 3 needed). Lower 'Skip first' or the bin size.")
         elif not yf.any():
             warns.append(f"Cannot fit: every bin after the first {skip_min} min has 0 detected CTCs.")
@@ -3306,43 +3412,55 @@ class TDiFCWindow:
             except Exception as e:
                 warns.append(f"The exponential fit failed: {e}")
 
-        n_tot = int(counts.sum())
         fit_rng = f"{edges[in_fit.argmax()]:g}-{edges[-1]:g} min" if in_fit.any() else "-"
-        foot = (f"fit: {fit_rng}, {int(in_fit.sum())} bins of {bin_min} min · {n_tot} detected CTCs in "
-                f"0-{edges[-1]:g} min (analysed: {self._fmt_hms(done)})")
+        foot = f"fit: {fit_rng}, {len(tf)} bins · {foot}"
         if fit is None:
             d["info"] = f"<b>No fit</b><br><span style='color:#555555'>{foot}</span>"
             return d
+        d["legend"].append(("fit", "single-phase exponential fit"))
         y0, k, se_y0, se_k, r2 = fit
         tt = np.linspace(skip_min, edges[-1], 400)
         d["curve"] = (tt / 60.0, y0 * np.exp(-k * (tt - skip_min)))
         pm = lambda v, se: f"{v:.3g} ± {se:.2g}" if np.isfinite(se) else f"{v:.3g}"
         r2s = f"{r2:.3f}" if np.isfinite(r2) else "n/a"
+        grey = "color:#555555"
+        what = (f"N(t) = detected {unit}; t = time since the recording start (min). Least-squares fit to the "
+                f"filled bins{f' (the first {skip_min} min left out)' if skip_min else ''}.")
+        if pulsed:
+            what += (" Pulsed laser: each bin is divided by its laser-ON minutes, so bins with more or less "
+                     "laser-ON time are comparable.")
         if k > 0:
             tau, se_tau = 1.0 / k, se_k / k ** 2
             arg = f"-t / {tau:.3g}" if skip_min == 0 else f"-(t - {skip_min}) / {tau:.3g}"
             d["info"] = (f"<b>Single-phase exponential decay</b><br>"
-                         f"<span style='font-size:13px'>N(t) = {y0:.3g} · e<sup>{arg}</sup></span>"
-                         f" &nbsp; <span style='color:#777777'>(t = time since the recording start, min)</span><br>"
+                         f"<span style='font-size:13px'>N(t) = {y0:.3g} · e<sup>{arg}</sup></span><br>"
                          f"<b>τ = {pm(tau, se_tau)} min</b> &nbsp;·&nbsp; "
                          f"<b>half-life t½ = τ · ln 2 = {pm(tau * np.log(2), se_tau * np.log(2))} min</b><br>"
-                         f"Y0 = {pm(y0, se_y0)} CTCs per {bin_min} min at t = {skip_min} min"
-                         f" &nbsp;·&nbsp; R² = {r2s}<br><span style='color:#555555'>{foot}</span>")
+                         f"Y0 = {pm(y0, se_y0)} {unit} at t = {skip_min} min &nbsp;·&nbsp; R² = {r2s}<br>"
+                         f"<span style='{grey}'>{what}<br>"
+                         f"τ (time constant): time for the CTC rate to fall to 1/e ≈ 37 %. "
+                         f"t½: time for it to halve. Y0: the fitted rate at the start of the fit. "
+                         f"R²: share of the bin-to-bin variation the curve explains (1 = perfect). "
+                         f"± : standard error of the fit.<br>{foot}</span>")
         else:
-            warns.append(f"No decay: the detected CTC counts do not decrease after the first {skip_min} min "
+            warns.append(f"No decay: the detected CTC rate does not decrease after the first {skip_min} min "
                          f"(fitted rate {k:.3g} per min), so there is no half-life. Check the 'Skip first' "
                          f"value or wait for more data.")
             d["info"] = (f"<b>Single-phase exponential fit</b> &nbsp; N(t) = {y0:.3g} · e<sup>-{k:.3g} · "
-                         f"(t - {skip_min})</sup> &nbsp; R² = {r2s}<br><span style='color:#555555'>{foot}</span>")
+                         f"(t - {skip_min})</sup> &nbsp; R² = {r2s}<br>"
+                         f"<span style='{grey}'>{what}<br>{foot}</span>")
         return d
 
     @staticmethod
     def _fill_clearance(h, d):
         p = h["plot"]
-        p.setLabel("left", f"Detected CTCs per {d['bin']} min")
+        p.setLabel("left", d["ylabel"])
         h["skip"].setData(*d["skip_xy"])
         h["pts"].setData(*d["fit_xy"])
         h["fit"].setData(*d["curve"])
+        h["legend"].clear()
+        for k, name in d["legend"]:
+            h["legend"].addItem(h[k], name)
         h["vline"].setVisible(d["vline"] is not None)
         if d["vline"] is not None:
             h["vline"].setValue(d["vline"])
@@ -3357,7 +3475,8 @@ class TDiFCWindow:
     def _update_clearance(self):
         if self._clr is None or not self._clr_on:
             return
-        key = (self._clr_bin.value(), self._clr_skip.value(),
+        key = (self._clr_bin.value(), self._clr_skip.value(), self._clr_fit,
+               (self._summary or {}).get("laser_mode"),
                int(self._final_t // (self._clr_bin.value() * 60)), len(self._det_t))
         if key == self._clr_key:
             return
@@ -3377,15 +3496,17 @@ class TDiFCWindow:
         if not path:
             return
         try:                                     # a full-size copy, whatever the width of the sidebar
-            h = self._make_clearance_fig(title=f"Clearance - {self.exp_name}")
+            h = self._make_clearance_fig(title=f"Clearance - {self.exp_name}", height=400)
             self._fill_clearance(h, self._clearance_data())
             fig = h["fig"]
             fig.setStyleSheet("QWidget#sidepage { background:#ffffff; }")
             fig.setAttribute(QtCore.Qt.WidgetAttribute.WA_DontShowOnScreen, True)
-            fig.resize(1000, 640)
+            fig.resize(680, 1400)
             fig.show()
             QtWidgets.QApplication.processEvents()
-            fig.grab().save(path)
+            bottom = max(w.geometry().bottom() for w in (h["plot"].getViewWidget(), h["info"], h["warn"])
+                         if w.isVisible()) + 1
+            fig.grab(QtCore.QRect(0, 0, fig.width(), bottom)).save(path)
             fig.close()
             fig.deleteLater()
             log_app.info("Clearance plot saved to %s", path)
@@ -3482,6 +3603,9 @@ class TDiFCWindow:
         self._buf.append(p["t_plot"], p["d_plot"])
         for c in p["cands"]:
             self._add_candidate(c)
+        for a, b in p.get("on", ()):
+            self._on_t0.append(a)
+            self._on_t1.append(b)
         self._summary = p["summary"]
         self._final_t = p["final_t"]
         self._last = p

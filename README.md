@@ -9,8 +9,8 @@ The folder is standalone: the code, the labeled training data, the trained model
 ```
 ├── tdifc_app.py               the real-time app (GUI), run from the terminal
 ├── tdifc_app_desktop.py       the same app with a start-up window, for the macOS app (see Desktop app)
-├── tdifc_app_desktop.spec     PyInstaller recipe of "t-DiFC Live v10.app"
-├── build_mac.sh               builds dist/t-DiFC Live v10.app and the zip to share
+├── tdifc_app_desktop.spec     PyInstaller recipe of "t-DiFC Live v11.app"
+├── build_mac.sh               builds dist/t-DiFC Live v11.app and the zip to share
 ├── requirements-build.txt     extra packages for the build (PyInstaller)
 ├── train_fusion_torch.py      trains the 5 seeds in PyTorch -> models/
 ├── evaluate_fusion_torch.py   val / test metrics at the 0.6 cut-off; comparison with the Keras seeds
@@ -155,7 +155,7 @@ or give the difference as `--laptop_minus_nas <s>`. Without either, the laptop �
 
 ## Desktop app (macOS)
 
-`tdifc_app_desktop.py` is `tdifc_app.py` with a start-up window, packaged as **t-DiFC Live v10.app**, so the app can be shared with people who do not use the terminal (no Python or environment needed).
+`tdifc_app_desktop.py` is `tdifc_app.py` with a start-up window, packaged as **t-DiFC Live v11.app**, so the app can be shared with people who do not use the terminal (no Python or environment needed).
 
 **Build** (on a Mac, in this folder, with the environment of *Setup*):
 
@@ -163,9 +163,9 @@ or give the difference as `--laptop_minus_nas <s>`. Without either, the laptop �
 ./build_mac.sh
 ```
 
-It takes about 3 min and writes `dist/t-DiFC Live v10.app` (~500 MB, PyTorch included) and **`dist/t-DiFC-Live-v10-mac-arm64.zip`** (~180 MB), the file to share (e.g. as a GitHub Release asset or by Teams / OneDrive). A build on Apple silicon runs on Apple-silicon Macs (M1 or later, macOS 12+); build on an Intel Mac for Intel Macs. `build/` and `dist/` are not committed.
+It takes about 3 min and writes `dist/t-DiFC Live v11.app` (~500 MB, PyTorch included) and **`dist/t-DiFC-Live-v11-mac-arm64.zip`** (~180 MB), the file to share (e.g. as a GitHub Release asset or by Teams / OneDrive). A build on Apple silicon runs on Apple-silicon Macs (M1 or later, macOS 12+); build on an Intel Mac for Intel Macs. `build/` and `dist/` are not committed.
 
-**Use.** Unzip, move *t-DiFC Live v10* to Applications and double-click it. The start-up window asks for:
+**Use.** Unzip, move *t-DiFC Live v11* to Applications and double-click it. The start-up window asks for:
 - **Data**: the experiment folder DiDAQ writes into (the one with `F1`, `F2`, …; choosing `F1` itself also works). The experiment name is read from the chunk files, and the window shows what it found (e.g. *7490 chunk files, about 20.8 h*). A folder that is still empty is fine: the app waits for DiDAQ.
 - **Analysis**: real time (default), offline then real time, or offline only (as `--analysis`).
 - **Results**: by default `~/Documents/t-DiFC results/<experiment name>/`, with `candidates.csv`, `summary.json`, `review.csv` and the log `tdifc_app.log`.
@@ -175,9 +175,9 @@ It takes about 3 min and writes `dist/t-DiFC Live v10.app` (~500 MB, PyTorch inc
 
 **Another scan without closing the app.** **📂 New scan…** (top right, next to Pause) opens the start-up window again; the current analysis goes on while you choose, and Cancel changes nothing. After **Start** and a confirmation, the current analysis stops and the app starts again on the new scan (a fresh start, so nothing of the previous scan is carried over). Its results stay in their folder; if the new scan uses the same results folder, its `candidates.csv`, `summary.json` and `tdifc_app.log` are replaced (`review.csv` is kept), and the confirmation says so. (`tdifc_app.py` from the terminal has no start-up window: there the scan is chosen on the command line.)
 
-**First start on another Mac.** The app is not signed with an Apple Developer ID, so macOS blocks it the first time: *"t-DiFC Live v10" cannot be opened* (or *Apple could not verify…*). Once per Mac:
+**First start on another Mac.** The app is not signed with an Apple Developer ID, so macOS blocks it the first time: *"t-DiFC Live v11" cannot be opened* (or *Apple could not verify…*). Once per Mac:
 - macOS 14 and older: right-click (Control-click) the app → **Open** → **Open**.
-- macOS 15 and newer: double-click once, then **System Settings → Privacy & Security**, scroll down to *"t-DiFC Live v10" was blocked* → **Open Anyway**.
+- macOS 15 and newer: double-click once, then **System Settings → Privacy & Security**, scroll down to *"t-DiFC Live v11" was blocked* → **Open Anyway**.
 
 macOS then asks once for access to the network volume (NAS) and the Documents folder: allow both. (Signing and notarizing the app with an Apple Developer account removes the warning.)
 

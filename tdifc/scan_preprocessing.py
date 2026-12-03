@@ -35,6 +35,7 @@ def preprocess_pulsed(data):
     peaks = []
     prev_stop = 0
     lens = []
+    regions = []                 # laser-ON regions analysed (sample start, end) - Clearance tab
     n_short = 0
     for s_idx, e_idx in zip(starts, stops):
         assert s_idx >= prev_stop, "overlapping ON regions"
@@ -50,10 +51,11 @@ def preprocess_pulsed(data):
         peaks.extend(np.asarray(pk, dtype=int) + s_idx)
         prev_stop = e_idx
         lens.append(e_idx - s_idx)
+        regions.append((int(s_idx), int(e_idx)))
     if not (np.isfinite(sig1).all() and np.isfinite(sig2).all()):
         raise RuntimeError("non-finite values after preprocessing")
     info = {"otsu_threshold": float(otsu), "n_on_regions": len(lens), "n_short_on_dropped": n_short,
-            "on_hours": float(np.sum(lens) / fs / 3600)}
+            "on_hours": float(np.sum(lens) / fs / 3600), "on_regions": regions}
     return sig1, sig2, np.array(sorted(peaks), dtype=int), info
 
 
@@ -61,7 +63,7 @@ def preprocess_regular(data):
     bs1, bs2, pk, _ = pp.PreProcessing(data, var.fs, var.background_sliding_window, var.rel_thresh,
                                        var.min_peak, var.max_peak, var.prominence_factor)
     return np.asarray(bs1), np.asarray(bs2), np.array(sorted(pk), dtype=int), {
-        "on_hours": len(data) / var.fs / 3600}
+        "on_hours": len(data) / var.fs / 3600, "on_regions": [(0, len(data))]}
 
 
 def is_pulsed(ch1):

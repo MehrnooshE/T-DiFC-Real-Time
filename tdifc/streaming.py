@@ -143,6 +143,7 @@ def new_stream(mode="auto"):
         "commit": 0,               # candidates before this sample are final (reported)
         "analysed_to": 0,          # samples received at the last analysis
         "on_samples": 0,           # laser-ON samples analysed (denominator of the rates)
+        "new_on": [],              # laser-ON regions (start, end samples) analysed by the last analyse()
     }
 
 
@@ -178,9 +179,11 @@ def seed(st, raw1, raw2, start, commit, on_samples):
 def analyse(st, final=False):
     """Analyse what can be analysed now. final=True: the recording has ended, analyse everything.
     Returns dict(peaks (sample numbers), raw, X, M (windows), edge, mode, otsu, start, stop (the
-    newly finalized samples), on_samples, buffering). buffering=True: nothing was analysed because
+    newly finalized samples), on_samples, on_regions (the laser-ON samples analysed now, as
+    (start, end)), buffering). buffering=True: nothing was analysed because
     more signal is needed (the first START_S, or a continuous buffer not full yet)."""
     start = st["commit"]
+    st["new_on"] = []
     if st["n"] < START_S * FS and not final:
         return _result(st, start, [], buffering=True)
     mode = _decide_mode(st)
@@ -225,6 +228,7 @@ def _analyse_pulsed(st, final):
         st["sig2"][a + s - st["offset"]:a + e - st["offset"]] = np.asarray(bs2)
         peaks.extend(int(p) + a + s for p in np.asarray(pk, int))
         st["on_samples"] += e - s
+        st["new_on"].append((a + s, a + e))
         last_end = e
     if final:
         new_commit = b
@@ -266,6 +270,7 @@ def _analyse_continuous(st, final):
     st["sig1"][lo - st["offset"]:hi - st["offset"]] = np.asarray(bs1)[lo - a:hi - a]
     st["sig2"][lo - st["offset"]:hi - st["offset"]] = np.asarray(bs2)[lo - a:hi - a]
     st["on_samples"] += end - commit
+    st["new_on"].append((commit, end))
     st["commit"] = end
     return peaks
 
@@ -302,7 +307,7 @@ def _result(st, start, peaks, buffering=False):
         edge = np.empty(0, bool)
     return {"peaks": peaks, "raw": raw, "X": X, "M": M, "edge": edge, "mode": st["mode"],
             "otsu": st["otsu"], "start": start, "stop": st["commit"], "on_samples": st["on_samples"],
-            "buffering": buffering}
+            "on_regions": list(st["new_on"]), "buffering": buffering}
 
 
 def _segment(st, a, b):
