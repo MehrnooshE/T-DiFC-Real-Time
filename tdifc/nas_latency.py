@@ -4,18 +4,19 @@ DAQ laptop -> NAS latency from the chunk files alone (the app's Latency tab).
 For every chunk file the app has analysed (recorded while it was loaded: no extra reads):
   Created on   the save time MATLAB writes into the .mat header (DAQ laptop clock, whole seconds),
                from the header scipy's loadmat returns (__header__)
-  NAS created  the file's creation time as the file server reports it (NAS clock, sub-second),
+  NAS complete the time the chunk is complete on the NAS: the last write of its last fiber file
+               (modified time, NAS clock, sub-second; it includes the copy by the sync tool, ~0.1 s),
                from the os.stat the loader makes anyway
   data time    the end of the chunk's data in recording time (its time vector, from the app's
                chunk table)
 
-Analysis (no clock-drift correction):
+Analysis (the app fits the drift and lasting clock jumps: e2e_latency.fit_b):
   - "Created on" steps vs the data steps (to the header's 1 s); long chunks (more data than usual)
   - the time between files arriving on the NAS
-  - delay_i = NAS created_i - (Created on_ref + data time since the ref chunk) - offset, with ONE
+  - delay_i = NAS complete_i - (Created on_ref + data time since the ref chunk) - offset, with ONE
     constant offset chosen so that the fastest file has delay 0. The fixed part (how long the
     fastest file took) cannot be separated from the clock offset; a drift between the two clocks
-    shows as a slope and a clock jump as a step (not corrected here).
+    shows as a slope and a clock jump as a step (the app corrects them: delay_corrected_ms).
 """
 import datetime as dt
 import re
@@ -42,7 +43,7 @@ def header_time(header):
 
 
 def analyse(times, chunks):
-    """times: {idx: (path, Created on, NAS created)}; chunks: {idx: (fname, data start s, data end s)}.
+    """times: {idx: (path, Created on, NAS complete)}; chunks: {idx: (fname, data start s, data end s)}.
     Returns a dict of per-chunk arrays and summary numbers, or None if fewer than 2 files are known."""
     idx = np.array(sorted(k for k in times if k in chunks and times[k][2] is not None), dtype=int)
     if len(idx) < 2:
@@ -87,7 +88,7 @@ def write_csv(path, a):
     import csv
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["chunk", "data_end_s", "data_length_s", "created_on_epoch_s", "nas_created_epoch_s", "delay_ms",
+        w.writerow(["chunk", "data_end_s", "data_length_s", "created_on_epoch_s", "nas_complete_epoch_s", "delay_ms",
                     "delay_corrected_ms"])
         for i in range(a["n_files"]):
             d = a["delay_ms"][i] if a["delay_ms"] is not None else np.nan

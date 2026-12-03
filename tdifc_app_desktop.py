@@ -2,7 +2,7 @@
 tdifc_app_desktop.py
 --------------------
 Desktop version of tdifc_app.py (same analysis and window), made to be packaged as a macOS app
-(build_mac.sh -> "dist/t-DiFC Live v9.app"). Differences to tdifc_app.py:
+(build_mac.sh -> "dist/t-DiFC Live v10.app"). Differences to tdifc_app.py:
   - started without --save_dir / --exp_name (double-click on the app), a start-up window asks for
     the experiment folder, the analysis mode, the results folder and the advanced options
     (remembered for the next start);
@@ -149,7 +149,7 @@ CLEARANCE_BIN_MIN    = 5        # default bin size of the clearance plot (min); 
 CLEARANCE_SKIP_MIN   = 0        # default: first X min left out of the exponential fit (still plotted)
 
 MODEL_PATH           = paths.MODEL_PATH
-APP_NAME             = "t-DiFC Live v9"
+APP_NAME             = "t-DiFC Live v10"
 RESULTS_HOME         = os.path.join(os.path.expanduser("~"), "Documents", "t-DiFC results")   # desktop default
 PROB_THRESHOLD       = var.cut_off   # replaced by the cut-off stored in the model file
 DEFAULT_REL_THRESH   = var.rel_thresh[0]   # peak threshold (x background std) the model was trained with
@@ -2503,11 +2503,12 @@ class TDiFCWindow:
         self._lat_p_step.addItem(self._lat_ref)
         lay.addWidget(w)
         note = QtWidgets.QLabel(
-            "Delay = NAS created − (Created on of the first chunk + data time since it) − one constant offset, "
+            "Delay = NAS complete − (Created on of the first chunk + data time since it) − one constant offset, "
             "with the fastest file at 0. Dashed line: the drift between the NAS clock and the DAQ's sample clock and "
             "any lasting clock jump (> 0.1 s, holding for 20 min), fitted to the fastest file of each 10 min (no fit "
             "under 30 min); the panel below shows the delay without them. Created on: the save time in the .mat header "
-            "(DAQ laptop clock, whole seconds). NAS created: the file's creation time on the NAS (NAS clock).")
+            "(DAQ laptop clock, whole seconds). NAS complete: the last write of the chunk's last fiber file on the NAS "
+            "(NAS clock; it includes the copy by the sync tool). This is B of the End-to-end page.")
         note.setObjectName("muted")
         note.setWordWrap(True)
         lay.addWidget(note)
@@ -2521,7 +2522,13 @@ class TDiFCWindow:
         """Report button: the header and NAS times of the chunk files analysed so far (recorded while
         they were loaded, no extra reads); drawn once, until the next Update."""
         self._lat_collect_chunks()
-        times = {k: (c[0],) + FILE_TIMES.get(c[0], (None, None)) for k, c in self._lat_chunks.items()}
+        snap = nas_app_latency.LOG.snapshot()                  # NAS complete: last write of the last fiber file
+        done = {}
+        for k, (_, _, names) in snap["reads"].items():
+            m = [snap["files"][n]["mtime"] for n in names if snap["files"].get(n, {}).get("mtime") is not None]
+            if m:
+                done[k] = max(m)
+        times = {k: (c[0], FILE_TIMES.get(c[0], (None, None))[0], done.get(k)) for k, c in self._lat_chunks.items()}
         self._lat_gen_btn.setVisible(False)
         self._lat_upd_btn.setVisible(True)
         a = nas_latency.analyse(times, dict(self._lat_chunks))
@@ -2941,6 +2948,7 @@ class TDiFCWindow:
         self._le_pbar.addItem(self._le_err)
         self._le_pbar.getAxis("bottom").setTicks([[(k, lab) for k, lab in zip(range(-4, 3), (
             "0.1 ms", "1 ms", "10 ms", "100 ms", "1 s", "10 s", "100 s"))], []])
+        self._le_pbar.getAxis("left").setWidth(130)              # room for the part names (else they are dropped)
         self._le_bar_txt = []
         lay.addWidget(self._le_wbar)
         # share of each part in the mean total: with and without the wait for signal
@@ -2972,13 +2980,13 @@ class TDiFCWindow:
         lay.addWidget(self._le_w2)
         note = QtWidgets.QLabel(
             "Per candidate. A, waiting for signal: its peak → the end of the chunk that reports it (recording time). "
-            "B, DAQ → NAS of that chunk = B1 + B2. B1: its NAS created time (the time the DAQ laptop → NAS page uses) "
-            "− the end of its data, minus the drift and lasting jumps fitted on the DAQ laptop → NAS page (no fit under 30 min of chunks: "
-            "B1 relative to the fastest chunk). B2: the copy on the NAS, created → complete (NAS clock). C, NAS → "
+            "B, DAQ → NAS of that chunk: the delay of the DAQ laptop → NAS page (the chunk complete on the NAS − the "
+            "end of its data), corrected there for drift and lasting jumps (no fit under 30 min of chunks). C, NAS → "
             "screen of that chunk: shown − its NAS complete time on this computer's clock (NAS clock read from its "
             "file server); C1 = NAS → data in memory, C2 = in the app. Live: the chunk arrived while the app was "
             "waiting for it, total A + B + C. Saved data (e.g. the app started after the recording): total "
-            "A + B + processing + scoring, as the rest was not that of a live scan. Not included, as it cannot be "
+            "A + B + read + C2, as visibility and polling need the app to be waiting while the file arrives. Not "
+            "included, as it cannot be "
             "measured without the DAQ laptop's clock: the save + sync time of the fastest chunk (a constant ≥ 0), "
             "so the totals are lower bounds. Detected = probability ≥ the cut-off. Bars and pies: the mean of each "
             "part (means, unlike medians, add up to the mean total) for the detected cells (all candidates if "
@@ -3009,8 +3017,8 @@ class TDiFCWindow:
         f = lambda v: f"{v:.1f} s" if abs(v) >= 1 else f"{v * 1e3:.0f} ms"   # noqa: E731
         lines = []
         groups = (("live", "Live", "A + B + C: the chunk arrived while the app was waiting for it"),
-                  ("saved", "Saved data", "A + B + processing + scoring: the chunk was saved before the app read "
-                                          "it, so NAS → memory and display were not those of a live scan"))
+                  ("saved", "Saved data", "A + B + read + C2: the chunk was saved before the app read it, so "
+                                          "visibility and polling cannot be measured"))
         for grp, title, what in groups:
             if not a[f"{grp}_all"]["stats"]["n"]:
                 if grp == "live":
@@ -3026,15 +3034,16 @@ class TDiFCWindow:
                 g = lambda k: f(pr[k]) if k in pr else "–"     # noqa: E731
                 lines.append(f"&nbsp;&nbsp;<b>{label}</b> ({st['n']:,}): median {f(st['median'])} · 95 % below "
                              f"{f(st['p95'])} · max {f(st['max'])}")
-                lines.append(f"&nbsp;&nbsp;&nbsp;&nbsp;A waiting for signal {g('A_s')} · B DAQ → NAS {g('B_s')} "
-                             f"(B1 sync starts {g('B1_s')} · B2 copy {g('B2_s')})")
+                lines.append(f"&nbsp;&nbsp;&nbsp;&nbsp;A waiting for signal {g('A_s')} · B DAQ → NAS {g('B_s')}")
                 if grp == "live":
                     lines.append(f"&nbsp;&nbsp;&nbsp;&nbsp;C1 NAS → memory {g('C1_s')} (visibility {g('visibility_s')} · "
                                  f"polling {g('polling_s')} · read {g('read_s')})")
                     lines.append(f"&nbsp;&nbsp;&nbsp;&nbsp;C2 in the app {g('C2_s')} (processing {g('processing_s')} · "
                                  f"scoring {g('scoring_s')} · holding {g('holding_s')} · display {g('display_s')})")
                 else:
-                    lines.append(f"&nbsp;&nbsp;&nbsp;&nbsp;processing {g('processing_s')} · scoring {g('scoring_s')}")
+                    lines.append(f"&nbsp;&nbsp;&nbsp;&nbsp;read {g('read_s')} · C2 in the app {g('C2_s')} (processing "
+                                 f"{g('processing_s')} · scoring {g('scoring_s')} · holding {g('holding_s')} · display "
+                                 f"{g('display_s')})")
         if a["live_all"]["stats"]["n"] and not a["clock_known"]:
             lines.append("The NAS clock is not known (see the NAS → app page): C cannot be computed.")
         if a["rows"]:
@@ -3043,7 +3052,7 @@ class TDiFCWindow:
         self._le_sum.setText("<br>".join(lines))
         grp = "live" if a["live_all"]["stats"]["n"] else "saved"          # plots: live if any, else saved data
         al, de = a[f"{grp}_all"], a[f"{grp}_detected"]
-        self._le_p.setLabel("left", "end to end (s)" if grp == "live" else "total, saved data (s)")
+        self._le_p.setLabel("left", "end to end (s)")
         self._le_sc_all.setData(al["hours"], al["s"])
         self._le_sc_det.setData(de["hours"], de["s"])
         self._lat_hist(self._le_bars, self._le_ph, de["s"])
@@ -3059,8 +3068,7 @@ class TDiFCWindow:
     # parts of the total, in the order of the chain; colours: the shades of their own page
     # (App -> screen green, DAQ laptop -> NAS blue, NAS -> app orange)
     E2E_PARTS = (("A_s", "Waiting for signal", (0, 138, 23), 0.0),
-                 ("B1_s", "DAQ → NAS: sync starts", (90, 143, 216), 0.0),
-                 ("B2_s", "DAQ → NAS: copy", (90, 143, 216), 0.45),
+                 ("B_s", "DAQ → NAS", (90, 143, 216), 0.0),
                  ("visibility_s", "Visibility", (230, 126, 34), 0.0),
                  ("polling_s", "Polling", (230, 126, 34), 0.3),
                  ("read_s", "Read", (230, 126, 34), 0.55),

@@ -7,19 +7,16 @@ being shown on the screen.
 
   A  waiting for signal: its peak -> the end of the chunk that reports it (recording time, from the
      time vector; tdifc/app_latency.py)
-  B  DAQ -> NAS of that report chunk = B1 + B2:
-     B1 DAQ -> the copy starts on the NAS, beyond the fastest chunk, corrected for clock drift and jumps:
-          y = the chunk's NAS created time (its first fiber file; the time the DAQ laptop -> NAS page
-              uses) - the end of its data (recording time)
-        y = constant + save/sync delay + clock effects. Its lower envelope (the fastest chunk in each
-        ENVELOPE_S window) is fitted with a straight line (drift between the NAS clock and the DAQ's
-        sample clock) plus one level shift per lasting jump (an envelope change > JUMP_S between two
-        neighbouring windows that holds for the next JUMP_HOLD windows; a slowdown that comes back is
-        real delay and stays in B1). B1 = y - fit. Shorter than MIN_FIT_S: no fit, B1 = y - its minimum.
-        (BCMM1, 20 h: drift -2.3 ppm and one jump of -0.75 s at 10.87 h; B1 corrected: median 2 ms,
-        max 0.22 s, instead of median 0.84 s, max 1.12 s.)
-     B2 the copy on the NAS: created (first file) -> modified (last file: the chunk is complete), both
-        on the NAS clock (ScBgMM60 D68 R2: median 100 ms, max 0.49 s).
+  B  DAQ -> NAS of that report chunk, as on the DAQ laptop -> NAS page: the time it is complete on
+     the NAS (the last write of its last fiber file, NAS clock; this includes the copy by the sync
+     tool) - the end of its data (recording time), corrected for clock drift and jumps:
+        y = NAS complete - end of the data = constant + save/sync delay + clock effects.
+     Its lower envelope (the fastest chunk in each ENVELOPE_S window) is fitted with a straight line
+     (drift between the NAS clock and the DAQ's sample clock) plus one level shift per lasting jump
+     (an envelope change > JUMP_S between two neighbouring windows that holds for the next JUMP_HOLD
+     windows; a slowdown that comes back is real delay and stays in B). B = y - fit. Shorter than
+     MIN_FIT_S: no fit, B = y - its minimum. (BCMM1, 20 h: drift -2.3 ppm and one jump of -0.75 s
+     at 10.87 h; B corrected: median 2 ms, max 0.22 s, instead of median 0.84 s, max 1.12 s.)
   C  NAS -> screen of that report chunk: shown (this computer's clock) - its NAS modified time
      converted to this computer's clock with the NAS clock readings (tdifc/nas_app_latency.py),
        C1 = NAS -> data in memory: visibility, polling, read (as on the NAS -> app page; with the
@@ -27,9 +24,9 @@ being shown on the screen.
        C2 = in the app: processing, scoring, holding, display (as on the App -> screen page).
 
 Live candidates (report chunk arrived while the app was waiting for it): total = A + B + C.
-Saved-data candidates (the chunk was saved before the app read it, e.g. a finished recording): C1,
-holding and display are not those of a live scan (the file waited on the NAS, chunks queued up), so
-their total = A + B + processing + scoring. The B fit uses every chunk read.
+Saved-data candidates (the chunk was saved before the app read it, e.g. a finished recording):
+visibility and polling cannot be measured (they need the app to be waiting while the file arrives),
+so their total = A + B + read + processing + scoring + holding + display. The B fit uses every chunk read.
 """
 import csv
 
@@ -48,7 +45,7 @@ def fit_b(t, y):
     t, y = np.asarray(t, float), np.asarray(y, float)
     if len(t) < 2 or t[-1] - t[0] < MIN_FIT_S:
         return np.full(len(y), y.min() if len(y) else 0.0), 0.0, [], \
-            f"shorter than {MIN_FIT_S // 60} min: no drift fit, B1 relative to the fastest chunk"
+            f"shorter than {MIN_FIT_S // 60} min: no drift fit, relative to the fastest chunk"
     w = ((t - t[0]) // ENVELOPE_S).astype(int)
     idx = np.array([np.flatnonzero(w == k)[np.argmin(y[w == k])] for k in np.unique(w)])
     te, ye = t[idx], y[idx]                            # the fastest chunk per window
@@ -73,11 +70,11 @@ def _stats(v):
         if len(v) else {"n": 0}
 
 
-PARTS = ("A_s", "B_s", "B1_s", "B2_s", "C1_s", "visibility_s", "polling_s", "read_s", "C2_s", "processing_s",
-         "scoring_s", "holding_s", "display_s")
+PARTS = ("A_s", "B_s", "C1_s", "visibility_s", "polling_s", "read_s", "C2_s", "processing_s", "scoring_s",
+         "holding_s", "display_s")
 # the parts that add up to the total (bar chart and pie charts), in the order of the chain
-LEAVES = ("A_s", "B1_s", "B2_s", "visibility_s", "polling_s", "read_s", "processing_s", "scoring_s",
-          "holding_s", "display_s")
+LEAVES = ("A_s", "B_s", "visibility_s", "polling_s", "read_s", "processing_s", "scoring_s", "holding_s",
+          "display_s")
 
 
 def means(rows, parts=LEAVES):
@@ -100,22 +97,20 @@ def analyse(app_snap, nas_snap, chunks, cut_off):
     rows, cands = app_snap
     files, reads, seen, clock = nas_snap["files"], nas_snap["reads"], nas_snap["seen"], sorted(nas_snap["clock"])
     visible = nas_snap["visible"]
-    # every chunk read: NAS created (its first fiber file), NAS modified (its last one), end of its data
-    born, done = {}, {}
+    # every chunk read: the time it is complete on the NAS (its last fiber file) and the end of its data
+    done = {}
     for k, (_, _, names) in reads.items():
         f = [files[n] for n in names if n in files]
-        if k in chunks and f and all(x.get("birth") is not None and x.get("mtime") is not None for x in f):
-            born[k], done[k] = min(x["birth"] for x in f), max(x["mtime"] for x in f)
-    if len(born) < 2:
+        if k in chunks and f and all(x.get("mtime") is not None for x in f):
+            done[k] = max(x["mtime"] for x in f)
+    if len(done) < 2:
         return None
-    ks = sorted(born, key=lambda k: chunks[k][2])
+    ks = sorted(done, key=lambda k: chunks[k][2])
     t = np.array([chunks[k][2] for k in ks])
-    y = np.array([born[k] for k in ks]) - t
+    y = np.array([done[k] for k in ks]) - t
     fit, drift, jumps, note = fit_b(t, y)
-    b1 = dict(zip(ks, y - fit))
-    b2 = {k: done[k] - born[k] for k in ks}
-    out = {"b_chunks": {"hours": t / 3600, "y": y - fit.min(), "fit": fit - fit.min(), "B1": y - fit,
-                        "B2": np.array([b2[k] for k in ks])},
+    bb = dict(zip(ks, y - fit))
+    out = {"b_chunks": {"hours": t / 3600, "y": y - fit.min(), "fit": fit - fit.min(), "B": y - fit},
            "drift": drift, "jumps": jumps, "note": note, "clock_known": bool(clock), "n_chunks": len(ks)}
     # NAS time -> this computer's clock (local folder: the same clock)
     ct, co = np.array([c[0] for c in clock]), np.array([c[1] for c in clock])
@@ -123,25 +118,23 @@ def analyse(app_snap, nas_snap, chunks, cut_off):
     per = []
     for k, t_peak, a, p in cands:
         r = rows.get(k, {})
-        if k not in b1 or not all(s in r for s in ("read", "analysed", "scored")):
+        if k not in bb or not all(s in r for s in STEPS) or k not in reads:
             continue
-        live = bool(seen.get(k, (0, False))[1]) and all(s in r for s in STEPS)
+        live = bool(seen.get(k, (0, False))[1])
         row = {"chunk_reported": k, "peak_time_s": t_peak, "probability": p, "detected": int(p >= cut_off),
-               "live": int(live), "A_s": a, "B1_s": float(b1[k]), "B2_s": float(b2[k]),
-               "processing_s": r["analysed"] - r["read"], "scoring_s": r["scored"] - r["analysed"]}
-        row["B_s"] = row["B1_s"] + row["B2_s"]
+               "live": int(live), "A_s": a, "B_s": float(bb[k]), "read_s": reads[k][1] - reads[k][0],
+               "processing_s": r["analysed"] - r["read"], "scoring_s": r["scored"] - r["analysed"],
+               "holding_s": r["queued"] - r["scored"], "display_s": r["shown"] - r["queued"],
+               "C2_s": r["shown"] - r["read"]}
         if live:
-            row.update(holding_s=r["queued"] - r["scored"], display_s=r["shown"] - r["queued"],
-                       C2_s=r["shown"] - r["read"])
             if to_mac is not None:
                 nas = to_mac(done[k])
                 row.update(C1_s=r["read"] - nas, C_s=r["shown"] - nas)
                 row["total_s"] = row["A_s"] + row["B_s"] + row["C_s"]
                 if k in visible:              # C1 = NAS -> in memory, its parts (as on the NAS -> app page)
-                    row.update(visibility_s=visible[k] - nas, polling_s=seen[k][0] - visible[k],
-                               read_s=reads[k][1] - reads[k][0])
-        else:                                 # saved data: what was measured for it
-            row["total_s"] = row["A_s"] + row["B_s"] + row["processing_s"] + row["scoring_s"]
+                    row.update(visibility_s=visible[k] - nas, polling_s=seen[k][0] - visible[k])
+        else:                                 # saved data: everything but visibility and polling
+            row["total_s"] = row["A_s"] + row["B_s"] + row["read_s"] + row["C2_s"]
         per.append(row)
     out["rows"] = per
     for group in ("live", "saved"):
@@ -155,14 +148,14 @@ def analyse(app_snap, nas_snap, chunks, cut_off):
     return out
 
 
-CSV_COLS = ["chunk_reported", "peak_time_s", "probability", "detected", "live", "A_s", "B_s", "B1_s", "B2_s",
+CSV_COLS = ["chunk_reported", "peak_time_s", "probability", "detected", "live", "A_s", "B_s",
             "C1_s", "visibility_s", "polling_s", "read_s", "C2_s", "processing_s", "scoring_s", "holding_s",
             "display_s", "C_s", "total_s"]
 
 
 def write_csv(path, a):
-    """Per candidate (latency_end_to_end.csv; total_s = A + B + C live, A + B + processing + scoring for
-    saved data) and, next to it, B per chunk (_chunks.csv)."""
+    """Per candidate (latency_end_to_end.csv; total_s = A + B + C live, A + B + read + C2 for saved data)
+    and, next to it, B per chunk (_chunks.csv)."""
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(CSV_COLS)
@@ -170,7 +163,7 @@ def write_csv(path, a):
             w.writerow([f"{r[c]:.4f}" if isinstance(r.get(c), float) else r.get(c, "") for c in CSV_COLS])
     with open(path.replace(".csv", "_chunks.csv"), "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["data_end_h", "nas_created_minus_recording_s", "fit_s", "B1_s", "B2_copy_s"])
+        w.writerow(["data_end_h", "nas_complete_minus_recording_s", "fit_s", "B_s"])
         bc = a["b_chunks"]
-        for row in zip(bc["hours"], bc["y"], bc["fit"], bc["B1"], bc["B2"]):
+        for row in zip(bc["hours"], bc["y"], bc["fit"], bc["B"]):
             w.writerow([f"{row[0]:.5f}"] + [f"{v:.4f}" for v in row[1:]])
