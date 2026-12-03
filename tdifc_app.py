@@ -71,7 +71,7 @@ from tdifc import streaming
 from tdifc.streaming import looks_pulsed
 from tdifc import peak_detection as pkd, scan_preprocessing as scp, spectral as spc
 from tdifc import signal_functions as sigf
-from tdifc import nas_latency, nas_app_latency, app_latency
+from tdifc import nas_latency, nas_app_latency, app_latency, e2e_latency
 from tdifc.latency import LatencyLog
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -2308,7 +2308,7 @@ class TDiFCWindow:
     # -------------------------------------------------------------- latency ---
     def _build_latency_tab(self):
         """Latency tab: sub-tabs per stage: DAQ laptop -> NAS (tdifc/nas_latency.py), NAS -> app
-        (tdifc/nas_app_latency.py), App -> screen (tdifc/app_latency.py)."""
+        (tdifc/nas_app_latency.py), App -> screen (tdifc/app_latency.py), End to end (tdifc/e2e_latency.py)."""
         page = QtWidgets.QWidget()
         page.setObjectName("sidepage")
         lay = QtWidgets.QVBoxLayout(page)
@@ -2318,9 +2318,10 @@ class TDiFCWindow:
         self._lat_tabs.addTab(self._build_nas_latency_page(), "DAQ laptop → NAS")
         self._lat_tabs.addTab(self._build_app_latency_page(), "NAS → app")
         self._lat_tabs.addTab(self._build_screen_latency_page(), "App → screen")
+        self._lat_tabs.addTab(self._build_e2e_latency_page(), "End to end")
         lay.addWidget(self._lat_tabs)
         self._lat_chunks, self._lat_pos, self._lat_result, self._la_result = {}, 0, None, None
-        self._ls_result = None
+        self._ls_result = self._le_result = None
         return page
 
     @staticmethod
@@ -2827,6 +2828,140 @@ class TDiFCWindow:
         try:
             app_latency.write_csv(path, a)
             log_app.info("Latency tables saved to %s (+ _candidates.csv)", path)
+        except Exception as e:
+            log_app.error("Save latency table failed: %s", e)
+
+    # End-to-end page: violet
+    LAT_E2E_RGB = (106, 76, 226)
+
+    def _build_e2e_latency_page(self):
+        page = QtWidgets.QWidget()
+        page.setObjectName("sidepage")
+        outer = QtWidgets.QVBoxLayout(page)
+        outer.setContentsMargins(4, 8, 4, 4)
+        outer.setSpacing(6)
+        ctl, self._le_gen_btn, self._le_upd_btn, self._le_csv_btn, self._le_png_btn, self._le_status = \
+            self._lat_controls(self._e2e_latency_generate, self._save_e2e_latency_csv,
+                               lambda: self._save_body_png(self._le_body, "latency_end_to_end.png"),
+                               "latency_end_to_end.csv")
+        outer.addLayout(ctl)
+        self._le_stack = QtWidgets.QStackedWidget()
+        self._le_stack.addWidget(self._lat_placeholder())
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        body = QtWidgets.QWidget()
+        body.setObjectName("sidepage")
+        lay = QtWidgets.QVBoxLayout(body)
+        lay.setContentsMargins(0, 0, 6, 0)
+        lay.setSpacing(6)
+        self._le_body = body
+        r, g, b = self.LAT_E2E_RGB
+        col = "#%02x%02x%02x" % (r, g, b)
+        lay.addWidget(self._section("End to end, per candidate", "its peak → shown on the screen"))
+        self._le_sum = QtWidgets.QLabel("")
+        self._le_sum.setWordWrap(True)
+        lay.addWidget(self._le_sum)
+        self._le_w1, self._le_p = self._lat_plot("recording time of the peak (h)", "end to end (s)", 200)
+        self._le_sc_all = pg.ScatterPlotItem(size=4, pen=pg.mkPen(None), brush=pg.mkBrush(170, 176, 186, 140))
+        self._le_sc_det = pg.ScatterPlotItem(size=5, pen=pg.mkPen(None), brush=pg.mkBrush(r, g, b, 200))
+        self._le_p.addItem(self._le_sc_all)
+        self._le_p.addItem(self._le_sc_det)
+        self._le_p.addItem(pg.InfiniteLine(pos=0, angle=0, pen=pg.mkPen("#888888", width=1)))
+        lay.addWidget(self._le_w1)
+        self._le_w2, self._le_ph, self._le_bars = self._lat_hist_plot("end to end (s)", col, 170, "detected cells")
+        lay.addWidget(self._le_w2)
+        lay.addWidget(self._section("DAQ → NAS (B): drift and jump correction",
+                                    "per chunk: NAS modified time − end of its data, relative"))
+        self._le_bnote = QtWidgets.QLabel("")
+        self._le_bnote.setObjectName("muted")
+        self._le_bnote.setWordWrap(True)
+        lay.addWidget(self._le_bnote)
+        self._le_w3, self._le_pb = self._lat_plot("recording time (h)", "NAS − recording (ms)", 200)
+        self._le_sc_b = pg.ScatterPlotItem(size=3, pen=pg.mkPen(None), brush=pg.mkBrush(r, g, b, 120))
+        self._le_fit = pg.PlotDataItem(pen=pg.mkPen("#24292f", width=1.5, style=QtCore.Qt.PenStyle.DashLine))
+        self._le_pb.addItem(self._le_sc_b)
+        self._le_pb.addItem(self._le_fit)
+        lay.addWidget(self._le_w3)
+        note = QtWidgets.QLabel(
+            "End to end = A + B + C, per candidate. A, waiting for signal: its peak → the end of the chunk that "
+            "reports it (recording time). B, DAQ → NAS of that chunk: its NAS modified time − the end of its data, "
+            "minus the fitted line below: a straight line through the fastest chunk of each 10 min (drift between "
+            "the NAS clock and the DAQ's sample clock) with a level shift at each lasting jump (> 0.1 s, holding "
+            "for 20 min; a slowdown that comes back stays in B); under 30 min of chunks no fit, B relative to the "
+            "fastest chunk. C, NAS → screen of that chunk: shown − its NAS modified time on this computer's clock "
+            "(NAS clock read from its file server); C1 = NAS → data in memory, C2 = in the app. Not included, as it "
+            "cannot be measured without the DAQ laptop's clock: the save + sync time of the fastest chunk (a "
+            "constant ≥ 0), so the end-to-end times are lower bounds. Only report chunks that arrived while the "
+            "app was waiting for them; detected = probability ≥ the cut-off.")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        lay.addStretch()
+        scroll.setWidget(body)
+        self._le_stack.addWidget(scroll)
+        outer.addWidget(self._le_stack, 1)
+        return page
+
+    def _e2e_latency_generate(self):
+        """Report button of the End-to-end page: the times recorded so far; drawn once, until Update."""
+        self._lat_collect_chunks()
+        a = e2e_latency.analyse(app_latency.snapshot(), nas_app_latency.LOG.snapshot(), dict(self._lat_chunks),
+                                self.cut_off)
+        self._le_result = a
+        self._le_gen_btn.setVisible(False)
+        self._le_upd_btn.setVisible(True)
+        if a is None:
+            self._le_status.setText("Needs at least two chunks read")
+            return
+        self._le_status.setText(f"Report of {len(a['rows']):,} candidates, B fitted on {a['n_chunks']:,} chunks, "
+                                f"made at {time.strftime('%H:%M:%S')}")
+        f = lambda v: f"{v:.1f} s" if abs(v) >= 1 else f"{v * 1e3:.0f} ms"   # noqa: E731
+        lines = []
+        for key, label in (("detected", "Detected cells"), ("all", "All candidates")):
+            st, pr = a[key]["stats"], a[key]["parts"]
+            if st["n"]:
+                lines.append(f"<b>{label}</b> ({st['n']:,}): median {f(st['median'])} · 95 % below {f(st['p95'])} · "
+                             f"max {f(st['max'])}")
+                if pr:
+                    lines.append(f"&nbsp;&nbsp;median parts: A waiting for signal {f(pr['A_s'])} · B DAQ → NAS "
+                                 f"{f(pr['B_s'])} · C1 NAS → memory {f(pr['C1_s'])} · C2 in the app {f(pr['C2_s'])}")
+            else:
+                lines.append(f"<b>{label}</b>: none yet")
+        if not a["clock_known"]:
+            lines.append("The NAS clock is not known (see the NAS → app page): C and the end-to-end times cannot be "
+                         "computed; B is shown below.")
+        elif not a["rows"]:
+            lines.append("No candidate reported with a chunk that arrived while the app was waiting for it "
+                         "(saved data, or a finished recording).")
+        self._le_sum.setText("<br>".join(lines))
+        al, de = a["all"], a["detected"]
+        self._le_sc_all.setData(al["hours"], al["s"])
+        self._le_sc_det.setData(de["hours"], de["s"])
+        self._lat_hist(self._le_bars, self._le_ph, de["s"])
+        for w in (self._le_w1, self._le_w2):
+            w.setVisible(bool(al["stats"]["n"]))
+        bc = a["b_chunks"]
+        self._le_sc_b.setData(bc["hours"], bc["y"] * 1e3)
+        self._le_fit.setData(bc["hours"], bc["fit"] * 1e3)
+        bs = np.asarray(bc["B"])
+        self._le_bnote.setText(f"{a['n_chunks']:,} chunks · fitted: {a['note']} · B after the correction: median "
+                               f"{np.median(bs) * 1e3:.0f} ms · 95 % below {np.percentile(bs, 95) * 1e3:.0f} ms · "
+                               f"max {bs.max() * 1e3:.0f} ms")
+        for p in (self._le_p, self._le_ph, self._le_pb):
+            p.enableAutoRange(x=True, y=p is not self._le_ph)
+        for b in (self._le_csv_btn, self._le_png_btn):
+            b.setEnabled(True)
+        self._le_stack.setCurrentIndex(1)
+
+    def _save_e2e_latency_csv(self):
+        a = self._le_result
+        if a is None:
+            return
+        path = os.path.join(self.out_dir, "latency_end_to_end.csv")
+        try:
+            e2e_latency.write_csv(path, a)
+            log_app.info("Latency tables saved to %s (+ _chunks.csv)", path)
         except Exception as e:
             log_app.error("Save latency table failed: %s", e)
 

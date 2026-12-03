@@ -9,8 +9,8 @@ The folder is standalone: the code, the labeled training data, the trained model
 ```
 ├── tdifc_app.py               the real-time app (GUI), run from the terminal
 ├── tdifc_app_desktop.py       the same app with a start-up window, for the macOS app (see Desktop app)
-├── tdifc_app_desktop.spec     PyInstaller recipe of "t-DiFC Live v7.app"
-├── build_mac.sh               builds dist/t-DiFC Live v7.app and the zip to share
+├── tdifc_app_desktop.spec     PyInstaller recipe of "t-DiFC Live v8.app"
+├── build_mac.sh               builds dist/t-DiFC Live v8.app and the zip to share
 ├── requirements-build.txt     extra packages for the build (PyInstaller)
 ├── train_fusion_torch.py      trains the 5 seeds in PyTorch -> models/
 ├── evaluate_fusion_torch.py   val / test metrics at the 0.6 cut-off; comparison with the Keras seeds
@@ -29,6 +29,7 @@ The folder is standalone: the code, the labeled training data, the trained model
 │   ├── nas_latency.py         DAQ laptop -> NAS latency from the chunk files (the window's Latency tab)
 │   ├── nas_app_latency.py     NAS -> app latency: watcher, NAS clock, analysis (Latency tab)
 │   ├── app_latency.py         App -> screen latency: processing, holding, display, waiting (Latency tab)
+│   ├── e2e_latency.py         end-to-end latency per candidate, B drift / jump correction (Latency tab)
 │   ├── metrics.py             metrics, scan-level bootstrap (copy of common.py)
 │   └── paths.py               folder paths, split loading
 ├── data/
@@ -113,6 +114,13 @@ Sub-tab **App → screen** (green): from a chunk's data in memory to its result 
 
 The top line adds them up per candidate: waiting for signal + read → shown of the chunk that reports it. Only real-time chunks that arrived while the app was waiting for them are counted (saved chunks are analysed back to back and queue up); a file fed in 10-s slices is not timed. Measured on 4 min of simulated scans at real-time speed (2026-12-01): pulsed — waiting median 13 s (the first minute's candidates up to 49 s), processing 25 ms, scoring 2 ms, display 0.25 s with the window looking every 500 ms (0.23 s of it waiting for its next look), 79 ms with 100 ms (69 ms waiting, 11 ms redrawing); continuous — waiting median 24 s (max 60 s), holding median 22 s, processing 18 ms (165 ms for the 62-s buffer), scoring up to 1.8 s for a buffer with ~50 candidates, display 0.5 s with 500 ms, 116 ms with 100 ms (redrawing a 60-s buffer: ~30-50 ms).
 
+Sub-tab **End to end** (violet): the latency of every candidate, from its peak to it being shown, as **A + B + C** (same **▶ Generate report** / **⟳ Update** / **💾 CSV** (`latency_end_to_end.csv` per candidate, `latency_end_to_end_chunks.csv` the B correction per chunk) / **💾 PNG**; `tdifc/e2e_latency.py`). Per candidate, because each candidate has its own A; B and C belong to the chunk that reports it (the same for all its candidates). Shown for detected cells (probability ≥ the cut-off) and for all candidates, with the median of each part:
+- **A**, waiting for signal: its peak → the end of the chunk that reports it (recording time; App → screen page).
+- **B**, DAQ → NAS of that chunk, corrected for clock drift and jumps: y = its NAS modified time − the end of its data; the fastest chunk of each 10 min is fitted with a straight line (drift between the NAS clock and the DAQ's sample clock) plus a level shift at each lasting jump (> 0.1 s and holding for 20 min; a slowdown that comes back is real delay and stays in B); B = y − fit. On BCMM1 (20 h): drift −2.33 ppm and one jump of −0.75 s at 10.87 h (chunk 3912) found automatically; B after the correction median 2 ms, 95 % 4 ms, max 0.22 s (before: median 0.84 s, max 1.12 s). Under 30 min of chunks there is no fit (B relative to the fastest chunk). The fit and the jumps are drawn on the page.
+- **C**, NAS → screen of that chunk: shown − its NAS modified time on this computer's clock (the NAS clock read from its file server), as C1 = NAS → data in memory and C2 = in the app.
+
+Not included: the save + sync time of the fastest chunk, a constant ≥ 0 that cannot be measured without the DAQ laptop's clock, so the end-to-end times are lower bounds. Only report chunks that arrived while the app was waiting for them are counted.
+
 **Folder watch (v5).** The Mac answers "no such file" from its cache for ~30 s, so with plain polling new chunks were seen 2–30 s after the NAS wrote them (in bursts of 3; measured on a live scan, 2026-11-18). A folder listing sees them in 0.2–0.4 s but costs ~0.27 ms per file (2 s at 7,200 files, a 20-h scan). In the live modes the watcher therefore keeps a folder watch (kqueue → SMB change notify) on F1, F2 …, and wakes the worker as soon as the next chunk is complete (the 1-s check stays as a fallback). On the live ScBgMM55 scan: visibility median 15 ms (max 129 ms), polling median 22 ms (was 0.44 s); a new chunk's read now includes the 0.2-s size check (median 0.32 s), because the file can be seen while it is still being written. The file-age check uses the NAS clock (with the NAS ~24 min slow, every file looked old to the Mac's clock). Measured cost of the measurement: none on the chunk processing or the NAS reads (within noise); the clock reading takes ~0.2 s of network time every 5 min in its own thread.
 
 **Clearance tab**: **▶ Generate plot** makes the clearance plot and its exponential fit; before the click nothing is computed. From then on the plot follows the new data.
@@ -147,7 +155,7 @@ or give the difference as `--laptop_minus_nas <s>`. Without either, the laptop �
 
 ## Desktop app (macOS)
 
-`tdifc_app_desktop.py` is `tdifc_app.py` with a start-up window, packaged as **t-DiFC Live v7.app**, so the app can be shared with people who do not use the terminal (no Python or environment needed).
+`tdifc_app_desktop.py` is `tdifc_app.py` with a start-up window, packaged as **t-DiFC Live v8.app**, so the app can be shared with people who do not use the terminal (no Python or environment needed).
 
 **Build** (on a Mac, in this folder, with the environment of *Setup*):
 
@@ -155,9 +163,9 @@ or give the difference as `--laptop_minus_nas <s>`. Without either, the laptop �
 ./build_mac.sh
 ```
 
-It takes about 3 min and writes `dist/t-DiFC Live v7.app` (~500 MB, PyTorch included) and **`dist/t-DiFC-Live-v7-mac-arm64.zip`** (~180 MB), the file to share (e.g. as a GitHub Release asset or by Teams / OneDrive). A build on Apple silicon runs on Apple-silicon Macs (M1 or later, macOS 12+); build on an Intel Mac for Intel Macs. `build/` and `dist/` are not committed.
+It takes about 3 min and writes `dist/t-DiFC Live v8.app` (~500 MB, PyTorch included) and **`dist/t-DiFC-Live-v8-mac-arm64.zip`** (~180 MB), the file to share (e.g. as a GitHub Release asset or by Teams / OneDrive). A build on Apple silicon runs on Apple-silicon Macs (M1 or later, macOS 12+); build on an Intel Mac for Intel Macs. `build/` and `dist/` are not committed.
 
-**Use.** Unzip, move *t-DiFC Live v7* to Applications and double-click it. The start-up window asks for:
+**Use.** Unzip, move *t-DiFC Live v8* to Applications and double-click it. The start-up window asks for:
 - **Data**: the experiment folder DiDAQ writes into (the one with `F1`, `F2`, …; choosing `F1` itself also works). The experiment name is read from the chunk files, and the window shows what it found (e.g. *7490 chunk files, about 20.8 h*). A folder that is still empty is fine: the app waits for DiDAQ.
 - **Analysis**: real time (default), offline then real time, or offline only (as `--analysis`).
 - **Results**: by default `~/Documents/t-DiFC results/<experiment name>/`, with `candidates.csv`, `summary.json`, `review.csv` and the log `tdifc_app.log`.
@@ -167,9 +175,9 @@ It takes about 3 min and writes `dist/t-DiFC Live v7.app` (~500 MB, PyTorch incl
 
 **Another scan without closing the app.** **📂 New scan…** (top right, next to Pause) opens the start-up window again; the current analysis goes on while you choose, and Cancel changes nothing. After **Start** and a confirmation, the current analysis stops and the app starts again on the new scan (a fresh start, so nothing of the previous scan is carried over). Its results stay in their folder; if the new scan uses the same results folder, its `candidates.csv`, `summary.json` and `tdifc_app.log` are replaced (`review.csv` is kept), and the confirmation says so. (`tdifc_app.py` from the terminal has no start-up window: there the scan is chosen on the command line.)
 
-**First start on another Mac.** The app is not signed with an Apple Developer ID, so macOS blocks it the first time: *"t-DiFC Live v7" cannot be opened* (or *Apple could not verify…*). Once per Mac:
+**First start on another Mac.** The app is not signed with an Apple Developer ID, so macOS blocks it the first time: *"t-DiFC Live v8" cannot be opened* (or *Apple could not verify…*). Once per Mac:
 - macOS 14 and older: right-click (Control-click) the app → **Open** → **Open**.
-- macOS 15 and newer: double-click once, then **System Settings → Privacy & Security**, scroll down to *"t-DiFC Live v7" was blocked* → **Open Anyway**.
+- macOS 15 and newer: double-click once, then **System Settings → Privacy & Security**, scroll down to *"t-DiFC Live v8" was blocked* → **Open Anyway**.
 
 macOS then asks once for access to the network volume (NAS) and the Documents folder: allow both. (Signing and notarizing the app with an Apple Developer account removes the warning.)
 
